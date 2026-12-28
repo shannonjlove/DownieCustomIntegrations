@@ -44,16 +44,50 @@ check_mounted() {
     return 0
   fi
 
-  # Match target path lexically against active mount table without statting mountpoints (preventing hangs on stale FUSE/NFS mounts)
-  while IFS= read -r mnt_pt; do
-    [[ -z "$mnt_pt" || "$mnt_pt" == "/" || "$mnt_pt" == "/System/Volumes/Data" || "$mnt_pt" == "/System/Volumes/VM" || "$mnt_pt" == "/System/Volumes/Preboot" ]] && continue
-    local norm_mnt="${mnt_pt%/}"
-    if [[ "$target" == "$norm_mnt" || "$target" == "$norm_mnt"/* ]]; then
-      return 0
-    fi
-  done < <(mount 2>/dev/null | awk -F' on ' '{print $2}' | awk '{print $1}')
+  # Safely verify target against mount table:
+  # 1. Lexically matches target against mountpoints (avoiding stats on unrelated/stale mounts)
+  # 2. Selects the most specific active mount
+  # 3. Validates commonpath on active mount to strictly prevent symlink escapes onto local disk
+  python3 -c '
+import sys, os
 
-  return 1
+dest = os.path.normpath(sys.argv[1])
+mount_lines = sys.stdin.read().splitlines()
+
+mount_points = []
+for line in mount_lines:
+    if " on " in line:
+        mnt = line.split(" on ")[1].split(" ")[0].rstrip("/")
+        if mnt and mnt not in ("/", "/System/Volumes/Data", "/System/Volumes/VM", "/System/Volumes/Preboot"):
+            mount_points.append(mnt)
+
+matched_mounts = [m for m in mount_points if dest == m or dest.startswith(m + "/")]
+if not matched_mounts:
+    sys.exit(1)
+
+active_mount = max(matched_mounts, key=len)
+
+curr = dest
+while curr and not os.path.exists(curr):
+    parent = os.path.dirname(curr)
+    if parent == curr:
+        break
+    curr = parent
+
+if not curr or not os.path.exists(curr):
+    sys.exit(1)
+
+resolved_target = os.path.realpath(curr)
+resolved_mount = os.path.realpath(active_mount)
+
+try:
+    if os.path.commonpath([resolved_target, resolved_mount]) != resolved_mount:
+        sys.exit(1)
+except ValueError:
+    sys.exit(1)
+
+sys.exit(0)
+' "$target" < <(mount 2>/dev/null)
 }
 
 if ! check_mounted "$CLOUD_DESTINATION"; then
