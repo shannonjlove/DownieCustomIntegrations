@@ -131,14 +131,14 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def check_url_redirects_safe(url: str) -> bool:
+def check_url_redirects_safe(url: str, timeout: float = 3.0) -> bool:
     """Verifies that URL and all its redirect hops do not target private/loopback IPs."""
     if is_private_or_loopback_url(url):
         return False
     opener = urllib.request.build_opener(SafeRedirectHandler)
     req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "CloudStreamBridge/1.0"})
     try:
-        with opener.open(req, timeout=10) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return not is_private_or_loopback_url(resp.geturl())
     except urllib.error.HTTPError as e:
         if e.code in (401, 403, 404, 405):
@@ -148,18 +148,22 @@ def check_url_redirects_safe(url: str) -> bool:
         return False
 
 
-def validate_hls_playlist_segments(playlist_url: str, max_depth: int = 3, visited: set = None) -> bool:
+def validate_hls_playlist_segments(playlist_url: str, max_depth: int = 3, visited: set = None, validated_hosts: set = None) -> bool:
     """
     Fetches the .m3u8 playlist safely, recursively inspects nested variant/rendition playlists,
     and verifies that zero segments, sub-playlists, or key URIs point to private/loopback/metadata endpoints.
+    Caches verified hosts so repeated segment lookups do not stall requests.
     """
     if visited is None:
         visited = set()
+    if validated_hosts is None:
+        validated_hosts = set()
+
     if playlist_url in visited or max_depth <= 0:
         return True
     visited.add(playlist_url)
 
-    if not check_url_redirects_safe(playlist_url):
+    if not check_url_redirects_safe(playlist_url, timeout=3.0):
         return False
     opener = urllib.request.build_opener(SafeRedirectHandler)
     req = urllib.request.Request(playlist_url, headers={"User-Agent": "CloudStreamBridge/1.0"})
@@ -174,29 +178,46 @@ def validate_hls_playlist_segments(playlist_url: str, max_depth: int = 3, visite
         return False
 
     base_url = final_url
+    base_host = urllib.parse.urlparse(base_url).netloc.lower()
+    if base_host:
+        validated_hosts.add(base_host)
+
     for line in content.splitlines():
         line = line.strip()
         if not line:
             continue
-        # Check URI attributes in tags like #EXT-X-KEY:METHOD=...,URI="http://..." or #EXT-X-MEDIA:...,URI="..."
+
+        # Check URI attributes in tags like #EXT-X-KEY or #EXT-X-MEDIA
         uri_matches = re.findall(r'URI=["\']([^"\']+)["\']', line)
         for uri in uri_matches:
             resolved_uri = urllib.parse.urljoin(base_url, uri)
-            if not check_url_redirects_safe(resolved_uri):
+            uri_host = urllib.parse.urlparse(resolved_uri).netloc.lower()
+            if is_private_or_loopback_url(resolved_uri):
                 logger.warning(f"HLS key/subplaylist URI blocked: {resolved_uri}")
                 return False
+            if uri_host not in validated_hosts:
+                if not check_url_redirects_safe(resolved_uri, timeout=3.0):
+                    logger.warning(f"HLS URI redirect check failed: {resolved_uri}")
+                    return False
+                validated_hosts.add(uri_host)
             if resolved_uri.split("?")[0].lower().endswith(".m3u8"):
-                if not validate_hls_playlist_segments(resolved_uri, max_depth - 1, visited):
+                if not validate_hls_playlist_segments(resolved_uri, max_depth - 1, visited, validated_hosts):
                     return False
 
         # Check media segment lines or variant stream lines (not starting with #)
         if not line.startswith("#"):
             segment_url = urllib.parse.urljoin(base_url, line)
-            if not check_url_redirects_safe(segment_url):
+            seg_host = urllib.parse.urlparse(segment_url).netloc.lower()
+            if is_private_or_loopback_url(segment_url):
                 logger.warning(f"HLS segment URL blocked: {segment_url}")
                 return False
+            if seg_host not in validated_hosts:
+                if not check_url_redirects_safe(segment_url, timeout=3.0):
+                    logger.warning(f"HLS segment host redirect check failed: {segment_url}")
+                    return False
+                validated_hosts.add(seg_host)
             if segment_url.split("?")[0].lower().endswith(".m3u8"):
-                if not validate_hls_playlist_segments(segment_url, max_depth - 1, visited):
+                if not validate_hls_playlist_segments(segment_url, max_depth - 1, visited, validated_hosts):
                     return False
     return True
 

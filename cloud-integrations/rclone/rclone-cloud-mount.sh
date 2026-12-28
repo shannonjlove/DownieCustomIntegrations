@@ -70,6 +70,17 @@ if [[ "$USE_RAMDISK" == "true" ]]; then
     CACHE_DIR="/Volumes/RCloneRAMCache"
   else
     USER_RUNTIME="${XDG_RUNTIME_DIR:-/tmp/user-${UID}}"
+    if [[ -L "$USER_RUNTIME" ]]; then
+      echo "Security Error: Parent runtime directory '${USER_RUNTIME}' is a symlink. Aborting." >&2
+      exit 1
+    fi
+    if [[ -e "$USER_RUNTIME" ]]; then
+      OWNER_UID="$(stat -c '%u' "$USER_RUNTIME" 2>/dev/null || stat -f '%u' "$USER_RUNTIME" 2>/dev/null || echo "")"
+      if [[ -n "$OWNER_UID" && "$OWNER_UID" != "$UID" ]]; then
+        echo "Security Error: Parent directory '${USER_RUNTIME}' is not owned by UID ${UID} (owned by ${OWNER_UID}). Aborting." >&2
+        exit 1
+      fi
+    fi
     mkdir -m 0700 -p "$USER_RUNTIME"
     CACHE_DIR="${USER_RUNTIME}/rclone-ramdisk-${REMOTE_NAME}"
     if [[ -L "$CACHE_DIR" ]]; then

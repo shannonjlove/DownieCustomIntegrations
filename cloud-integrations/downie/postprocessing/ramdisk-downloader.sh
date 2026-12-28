@@ -31,6 +31,17 @@ create_ramdisk() {
     MOUNT_PATH="/Volumes/${RAMDISK_NAME}"
   else
     USER_RUNTIME="${XDG_RUNTIME_DIR:-/tmp/user-${UID}}"
+    if [[ -L "$USER_RUNTIME" ]]; then
+      echo "Security Error: Parent runtime directory '${USER_RUNTIME}' is a symlink. Aborting." >&2
+      exit 1
+    fi
+    if [[ -e "$USER_RUNTIME" ]]; then
+      OWNER_UID="$(stat -c '%u' "$USER_RUNTIME" 2>/dev/null || stat -f '%u' "$USER_RUNTIME" 2>/dev/null || echo "")"
+      if [[ -n "$OWNER_UID" && "$OWNER_UID" != "$UID" ]]; then
+        echo "Security Error: Parent directory '${USER_RUNTIME}' is not owned by UID ${UID} (owned by ${OWNER_UID}). Aborting." >&2
+        exit 1
+      fi
+    fi
     mkdir -m 0700 -p "$USER_RUNTIME"
     MOUNT_PATH="${USER_RUNTIME}/${RAMDISK_NAME}"
     if [[ -L "$MOUNT_PATH" ]]; then
@@ -72,12 +83,29 @@ destroy_ramdisk() {
       echo "RAM disk /Volumes/${RAMDISK_NAME} is not mounted."
     fi
   else
-    USER_RUNTIME="${XDG_RUNTIME_DIR:-/tmp/user-${UID}}"
-    MOUNT_PATH="${USER_RUNTIME}/${RAMDISK_NAME}"
-    if mountpoint -q "$MOUNT_PATH"; then
-      sudo umount "$MOUNT_PATH"
-      rmdir "$MOUNT_PATH" || true
-      echo "RAM disk unmounted."
+    # Inspect candidate paths and active mounts to clean up regardless of XDG_RUNTIME_DIR changes
+    local candidate_paths=()
+    if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+      candidate_paths+=("${XDG_RUNTIME_DIR}/${RAMDISK_NAME}")
+    fi
+    candidate_paths+=("/tmp/user-${UID}/${RAMDISK_NAME}")
+    while IFS= read -r mnt; do
+      if [[ "$mnt" =~ /${RAMDISK_NAME}$ ]]; then
+        candidate_paths+=("$mnt")
+      fi
+    done < <(mount 2>/dev/null | awk -F' on ' '{print $2}' | awk '{print $1}')
+
+    local unmounted_any=false
+    for p in $(printf '%s\n' "${candidate_paths[@]}" 2>/dev/null | sort -u); do
+      if mountpoint -q "$p" 2>/dev/null; then
+        sudo umount "$p" 2>/dev/null || true
+        rmdir "$p" 2>/dev/null || true
+        echo "RAM disk unmounted from: $p"
+        unmounted_any=true
+      fi
+    done
+    if [[ "$unmounted_any" == "false" ]]; then
+      echo "Downie RAM disk is not mounted."
     fi
   fi
 }
@@ -90,11 +118,25 @@ status_ramdisk() {
       echo "Downie RAM disk is not mounted."
     fi
   else
-    USER_RUNTIME="${XDG_RUNTIME_DIR:-/tmp/user-${UID}}"
-    MOUNT_PATH="${USER_RUNTIME}/${RAMDISK_NAME}"
-    if mountpoint -q "$MOUNT_PATH"; then
-      df -h "$MOUNT_PATH"
-    else
+    local candidate_paths=()
+    if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+      candidate_paths+=("${XDG_RUNTIME_DIR}/${RAMDISK_NAME}")
+    fi
+    candidate_paths+=("/tmp/user-${UID}/${RAMDISK_NAME}")
+    while IFS= read -r mnt; do
+      if [[ "$mnt" =~ /${RAMDISK_NAME}$ ]]; then
+        candidate_paths+=("$mnt")
+      fi
+    done < <(mount 2>/dev/null | awk -F' on ' '{print $2}' | awk '{print $1}')
+
+    local found=false
+    for p in $(printf '%s\n' "${candidate_paths[@]}" 2>/dev/null | sort -u); do
+      if mountpoint -q "$p" 2>/dev/null; then
+        df -h "$p"
+        found=true
+      fi
+    done
+    if [[ "$found" == "false" ]]; then
       echo "Downie RAM disk is not mounted."
     fi
   fi
