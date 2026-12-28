@@ -31,6 +31,7 @@ import logging
 import subprocess
 import threading
 import shutil
+import tempfile
 import socket
 import ipaddress
 import urllib.request
@@ -159,7 +160,11 @@ def validate_hls_playlist_segments(playlist_url: str, max_depth: int = 3, visite
     if validated_hosts is None:
         validated_hosts = set()
 
-    if playlist_url in visited or max_depth <= 0:
+    if max_depth <= 0:
+        logger.warning(f"HLS playlist exceeded maximum recursion depth: {playlist_url}")
+        return False
+
+    if playlist_url in visited:
         return True
     visited.add(playlist_url)
 
@@ -542,52 +547,99 @@ class CloudStreamer:
         return True
 
     @staticmethod
-    def stream_hls_via_ffmpeg(m3u8_url: str, remote_target: str, filename: str) -> bool:
+    def stream_hls_via_ffmpeg(m3u8_url: str, remote_target: str, filename: str,
+                              proxy_url_base: str = None) -> bool:
         """
         Stitches HLS/DASH streams into fragmented MP4 using ffmpeg stdout pipe
         and writes directly to cloud remote via 'rclone rcat'.
         Crucial: uses '-movflags frag_keyframe+empty_moov' to allow writing
         MP4 to non-seekable stdout without temporary local disk cache!
         Concurrently drains ffmpeg stderr to prevent OS pipe buffer deadlocks.
+        If proxy_url_base is provided, rewrites playlist URLs through the local safe
+        proxy, enforcing SafeRedirectHandler on every segment and redirect dynamically.
         """
         if not check_tool_installed("ffmpeg") or not check_tool_installed("rclone"):
             raise RuntimeError("ffmpeg and rclone must be installed.")
 
         dest_file = f"{remote_target.rstrip('/')}/{filename}"
-        ffmpeg_cmd = [
-            "ffmpeg", "-y", "-loglevel", "error",
-            "-protocol_whitelist", "http,https,tcp,tls,crypto",
-            "-i", m3u8_url,
-            "-c", "copy",
-            "-f", "mp4",
-            "-movflags", "frag_keyframe+empty_moov",
-            "-"
-        ]
-        rclone_cmd = ["rclone", "rcat", dest_file]
+        input_target = m3u8_url
+        temp_playlist = None
 
-        logger.info(f"Streaming HLS via ffmpeg to rclone rcat -> {dest_file}")
-        ffmpeg_proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        t_ffmpeg, ffmpeg_err_lines = CloudStreamer._drain_stderr(ffmpeg_proc)
+        if proxy_url_base:
+            try:
+                opener = urllib.request.build_opener(SafeRedirectHandler)
+                req = urllib.request.Request(m3u8_url, headers={"User-Agent": "CloudStreamBridge/1.0"})
+                with opener.open(req, timeout=30) as resp:
+                    base_url = resp.geturl()
+                    content = resp.read().decode("utf-8", errors="ignore")
 
-        rclone_proc = subprocess.Popen(rclone_cmd, stdin=ffmpeg_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if ffmpeg_proc.stdout:
-            ffmpeg_proc.stdout.close()
+                out_lines = []
+                for line in content.splitlines():
+                    stripped = line.strip()
+                    if not stripped:
+                        out_lines.append(line)
+                        continue
+                    if "URI=" in stripped:
+                        def repl(m):
+                            raw = m.group(1)
+                            resolved = urllib.parse.urljoin(base_url, raw)
+                            return f'URI="{proxy_url_base}&url={urllib.parse.quote(resolved, safe="")}"'
+                        out_lines.append(re.sub(r'URI=["\']([^"\']+)["\']', repl, line))
+                    elif not stripped.startswith("#"):
+                        resolved = urllib.parse.urljoin(base_url, stripped)
+                        out_lines.append(f"{proxy_url_base}&url={urllib.parse.quote(resolved, safe='')}")
+                    else:
+                        out_lines.append(line)
 
-        rclone_out, rclone_err = rclone_proc.communicate()
-        t_ffmpeg.join(timeout=5)
-        ffmpeg_proc.wait()
+                temp_fd, temp_playlist = tempfile.mkstemp(prefix="safe_hls_", suffix=".m3u8")
+                with os.fdopen(temp_fd, "w") as f:
+                    f.write("\n".join(out_lines))
+                input_target = temp_playlist
+            except Exception as e:
+                logger.warning(f"Could not rewrite HLS playlist through proxy, using validated direct URL: {e}")
+                input_target = m3u8_url
 
-        if ffmpeg_proc.returncode != 0:
-            err_msg = b"".join(ffmpeg_err_lines).decode('utf-8', errors='replace')
-            logger.error(f"ffmpeg failed with code {ffmpeg_proc.returncode}: {err_msg}")
-            return False
+        try:
+            ffmpeg_cmd = [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
+                "-i", input_target,
+                "-c", "copy",
+                "-f", "mp4",
+                "-movflags", "frag_keyframe+empty_moov",
+                "-"
+            ]
+            rclone_cmd = ["rclone", "rcat", dest_file]
 
-        if rclone_proc.returncode != 0:
-            logger.error(f"rclone rcat failed with code {rclone_proc.returncode}: {rclone_err}")
-            return False
+            logger.info(f"Streaming HLS via ffmpeg to rclone rcat -> {dest_file}")
+            ffmpeg_proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            t_ffmpeg, ffmpeg_err_lines = CloudStreamer._drain_stderr(ffmpeg_proc)
 
-        logger.info(f"Successfully streamed HLS to {dest_file}")
-        return True
+            rclone_proc = subprocess.Popen(rclone_cmd, stdin=ffmpeg_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if ffmpeg_proc.stdout:
+                ffmpeg_proc.stdout.close()
+
+            rclone_out, rclone_err = rclone_proc.communicate()
+            t_ffmpeg.join(timeout=5)
+            ffmpeg_proc.wait()
+
+            if ffmpeg_proc.returncode != 0:
+                err_msg = b"".join(ffmpeg_err_lines).decode('utf-8', errors='replace')
+                logger.error(f"ffmpeg failed with code {ffmpeg_proc.returncode}: {err_msg}")
+                return False
+
+            if rclone_proc.returncode != 0:
+                logger.error(f"rclone rcat failed with code {rclone_proc.returncode}: {rclone_err}")
+                return False
+
+            logger.info(f"Successfully streamed HLS to {dest_file}")
+            return True
+        finally:
+            if temp_playlist and os.path.exists(temp_playlist):
+                try:
+                    os.remove(temp_playlist)
+                except Exception:
+                    pass
 
 
 # ==============================================================================
@@ -654,6 +706,47 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                 "ffmpeg_available": check_tool_installed("ffmpeg"),
                 "curl_available": check_tool_installed("curl")
             })
+        elif parsed.path == "/hls-proxy":
+            query = urllib.parse.parse_qs(parsed.query)
+            token = query.get("token", [None])[0]
+            if self.auth_token and not (token and secrets.compare_digest(token, self.auth_token)):
+                self.send_response(401)
+                self.end_headers()
+                return
+
+            target_url = query.get("url", [None])[0]
+            if not target_url or not validate_url(target_url):
+                self.send_response(400)
+                self.end_headers()
+                return
+
+            if not self.allow_private_targets and is_private_or_loopback_url(target_url):
+                self.send_response(403)
+                self.end_headers()
+                return
+
+            opener = urllib.request.build_opener(SafeRedirectHandler)
+            req = urllib.request.Request(target_url, headers={"User-Agent": "CloudStreamBridge/1.0"})
+            try:
+                with opener.open(req, timeout=30) as resp:
+                    final_url = resp.geturl()
+                    if not self.allow_private_targets and is_private_or_loopback_url(final_url):
+                        self.send_response(403)
+                        self.end_headers()
+                        return
+
+                    self.send_response(200)
+                    content_type = resp.headers.get("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Type", content_type)
+                    self.end_headers()
+                    shutil.copyfileobj(resp, self.wfile)
+            except urllib.error.HTTPError as e:
+                self.send_response(e.code)
+                self.end_headers()
+            except Exception as e:
+                logger.error(f"HLS proxy error fetching {target_url}: {e}")
+                self.send_response(502)
+                self.end_headers()
         else:
             self._send_json(404, {"error": "Not found"})
 
@@ -706,11 +799,13 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                     self._send_json(400, {"error": "Forbidden target: HLS playlist references private or loopback segment endpoints"})
                     return
 
+            proxy_url_base = f"http://127.0.0.1:{self.server.server_port}/hls-proxy?token={self.auth_token or ''}"
+
             def do_stream_work():
                 try:
                     if is_hls:
                         target_file = filename if filename.endswith(".mp4") else f"{filename}.mp4"
-                        return CloudStreamer.stream_hls_via_ffmpeg(url, remote, target_file)
+                        return CloudStreamer.stream_hls_via_ffmpeg(url, remote, target_file, proxy_url_base=proxy_url_base)
                     else:
                         return CloudStreamer.stream_via_python_pipe(url, remote, filename)
                 except Exception as e:

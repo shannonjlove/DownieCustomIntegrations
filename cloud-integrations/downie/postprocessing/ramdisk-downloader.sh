@@ -72,13 +72,15 @@ destroy_ramdisk() {
       if [[ -z "$DISK_NODE" ]]; then
         DISK_NODE="$(diskutil info "/Volumes/${RAMDISK_NAME}" 2>/dev/null | awk -F: '/Device Node:/ {print $2}' | tr -d '[:space:]')"
       fi
-      diskutil unmount force "/Volumes/${RAMDISK_NAME}" 2>/dev/null || umount "/Volumes/${RAMDISK_NAME}" 2>/dev/null || true
-      if [[ -n "$DISK_NODE" ]]; then
-        hdiutil detach "$DISK_NODE" -force 2>/dev/null || true
+      if diskutil unmount force "/Volumes/${RAMDISK_NAME}" 2>/dev/null || umount "/Volumes/${RAMDISK_NAME}" 2>/dev/null; then
+        if [[ -n "$DISK_NODE" ]]; then
+          hdiutil detach "$DISK_NODE" -force 2>/dev/null || true
+        fi
+        echo "RAM disk unmounted and backing device detached."
       else
-        hdiutil detach "/Volumes/${RAMDISK_NAME}" -force 2>/dev/null || true
+        echo "Error: Failed to unmount /Volumes/${RAMDISK_NAME}." >&2
+        exit 1
       fi
-      echo "RAM disk unmounted and backing device detached."
     else
       echo "RAM disk /Volumes/${RAMDISK_NAME} is not mounted."
     fi
@@ -98,10 +100,14 @@ destroy_ramdisk() {
     local unmounted_any=false
     for p in $(printf '%s\n' "${candidate_paths[@]}" 2>/dev/null | sort -u); do
       if mountpoint -q "$p" 2>/dev/null; then
-        sudo umount "$p" 2>/dev/null || true
-        rmdir "$p" 2>/dev/null || true
-        echo "RAM disk unmounted from: $p"
-        unmounted_any=true
+        if sudo umount "$p"; then
+          rmdir "$p" 2>/dev/null || true
+          echo "RAM disk unmounted from: $p"
+          unmounted_any=true
+        else
+          echo "Error: Failed to unmount RAM disk at $p (device may be busy)." >&2
+          exit 1
+        fi
       fi
     done
     if [[ "$unmounted_any" == "false" ]]; then

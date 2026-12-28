@@ -324,6 +324,19 @@ class TestCloudStreamBridge(unittest.TestCase):
                 urllib.request.urlopen(req, timeout=5)
             self.assertEqual(ctx.exception.code, 400)
 
+            # 10. /hls-proxy endpoint validation (auth + SSRF protection)
+            # Unauthenticated proxy request returns 401
+            req_no_auth = urllib.request.Request(f"{base_url}/hls-proxy?url=https%3A%2F%2Fhttpbin.org%2Frobots.txt")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req_no_auth, timeout=5)
+            self.assertEqual(ctx.exception.code, 401)
+
+            # Authenticated proxy request targeting private IP returns 403
+            req_ssrf = urllib.request.Request(f"{base_url}/hls-proxy?token={test_token}&url=http%3A%2F%2F127.0.0.1%3A8080%2Fsecret")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req_ssrf, timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+
         finally:
             server.shutdown()
             server.server_close()
