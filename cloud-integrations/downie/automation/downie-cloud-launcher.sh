@@ -31,14 +31,16 @@ check_mounted() {
     return 0
   fi
 
-  # Normalize target path
+  # Normalize and resolve any symlinks to find the real canonical path
   local norm_target
-  norm_target="$(python3 -c "import os, sys; print(os.path.normpath(sys.argv[1]))" "$target" 2>/dev/null || echo "$target")"
+  norm_target="$(python3 -c "import os, sys; print(os.path.realpath(sys.argv[1]))" "$target" 2>/dev/null || echo "$target")"
 
-  # Match against active mount table, excluding root and system firmlink volumes
+  # Match against active mount table, resolving mount points as well
   while IFS= read -r mnt_pt; do
     [[ -z "$mnt_pt" || "$mnt_pt" == "/" || "$mnt_pt" == "/System/Volumes/Data" || "$mnt_pt" == "/System/Volumes/VM" || "$mnt_pt" == "/System/Volumes/Preboot" ]] && continue
-    if [[ "$norm_target" == "$mnt_pt" || "$norm_target" == "$mnt_pt"/* ]]; then
+    local real_mnt
+    real_mnt="$(python3 -c "import os, sys; print(os.path.realpath(sys.argv[1]))" "$mnt_pt" 2>/dev/null || echo "$mnt_pt")"
+    if [[ "$norm_target" == "$mnt_pt" || "$norm_target" == "$mnt_pt"/* || "$norm_target" == "$real_mnt" || "$norm_target" == "$real_mnt"/* ]]; then
       return 0
     fi
   done < <(mount 2>/dev/null | awk -F' on ' '{print $2}' | awk '{print $1}')

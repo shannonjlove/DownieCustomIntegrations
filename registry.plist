@@ -118,7 +118,7 @@
 		<key>sampleLink</key>
 		<string>https://my.pcloud.com/publink/show?code=sample</string>
 		<key>supportedURLRegex</key>
-		<string>^https?://([a-zA-Z0-9-]+\.)?pcloud\.(com|ch)/.*$</string>
+		<string>^https?://([a-zA-Z0-9-]+\.)?pcloud\.(com|ch|link)/.*$</string>
 		<key>version</key>
 		<string>1.0.1</string>
 	</dict>

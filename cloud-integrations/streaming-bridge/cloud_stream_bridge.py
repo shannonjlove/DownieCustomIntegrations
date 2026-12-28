@@ -191,7 +191,7 @@ class CloudRemoteUploader:
         logger.info(f"Triggering pCloud remote upload: {url} -> {folder_path}")
 
         req = urllib.request.Request(endpoint, headers={"User-Agent": "CloudStreamBridge/1.0"})
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with urllib.request.urlopen(req, timeout=180) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             logger.info(f"pCloud response: {data}")
             return data
@@ -536,8 +536,31 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "Invalid or missing 'url' parameter: must start with http:// or https:// and cannot start with '-'"})
                 return
 
+            # If token not in request body, load from environment or per-user configuration file
             if not token:
-                self._send_json(400, {"error": "Missing 'token' parameter"})
+                if provider == "pcloud":
+                    token = os.environ.get("PCLOUD_AUTH_TOKEN") or os.environ.get("PCLOUD_TOKEN") or os.environ.get("PCLOUD_ACCESS_TOKEN")
+                    if not token:
+                        cfg_file = os.path.expanduser("~/.config/cloud_stream_bridge/pcloud_token")
+                        if os.path.isfile(cfg_file):
+                            try:
+                                with open(cfg_file, "r") as f:
+                                    token = f.read().strip()
+                            except Exception:
+                                pass
+                elif provider == "dropbox":
+                    token = os.environ.get("DROPBOX_AUTH_TOKEN") or os.environ.get("DROPBOX_TOKEN") or os.environ.get("DROPBOX_ACCESS_TOKEN")
+                    if not token:
+                        cfg_file = os.path.expanduser("~/.config/cloud_stream_bridge/dropbox_token")
+                        if os.path.isfile(cfg_file):
+                            try:
+                                with open(cfg_file, "r") as f:
+                                    token = f.read().strip()
+                            except Exception:
+                                pass
+
+            if not token:
+                self._send_json(400, {"error": f"Missing credentials: no '{provider}' token in request body or server configuration (set {provider.upper()}_AUTH_TOKEN or ~/.config/cloud_stream_bridge/{provider}_token)"})
                 return
 
             try:
@@ -549,7 +572,11 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                     folder = req_data.get("folder", "/Downloads")
                     name = sanitize_filename(req_data.get("filename") or get_filename_from_url(url))
                     res = CloudRemoteUploader.upload_pcloud(url, token, folder, name, api_host)
-                    self._send_json(200, res)
+                    if res.get("result") == 0:
+                        self._send_json(200, res)
+                    else:
+                        pcloud_err = res.get("error", f"pCloud error code {res.get('result')}")
+                        self._send_json(502, {"error": pcloud_err, "pcloud_response": res})
                 elif provider == "dropbox":
                     name = sanitize_filename(req_data.get("filename") or get_filename_from_url(url))
                     dest = f"{(req_data.get('path') or '/Downloads').rstrip('/')}/{name}"

@@ -46,19 +46,37 @@
     if (bridgeToken) {
         xhr.setRequestHeader("X-Auth-Token", bridgeToken);
     }
-    xhr.timeout = 30000;
+    xhr.timeout = 180000;
 
     xhr.onload = function() {
         if (xhr.status === 200) {
-            window.downie.log("[pCloud] Remote upload accepted by pCloud server!");
-            var receipt = {
-                "title": "[pCloud Remote Queued] " + title,
-                "url": "data:text/plain;charset=utf-8," + encodeURIComponent("pCloud server-side download initiated for: " + mediaURL)
-            };
-            window.downie.reportDownload(receipt);
-            window.downie.reportDone();
+            try {
+                var resp = JSON.parse(xhr.responseText);
+                if (resp && resp.result === 0) {
+                    window.downie.log("[pCloud] Remote upload accepted by pCloud server!");
+                    var receipt = {
+                        "title": "[pCloud Remote Queued] " + title,
+                        "url": "data:text/plain;charset=utf-8," + encodeURIComponent("pCloud server-side download initiated for: " + mediaURL)
+                    };
+                    window.downie.reportDownload(receipt);
+                    window.downie.reportDone();
+                    return;
+                } else {
+                    var msg = (resp && resp.error) ? resp.error : ("code " + (resp ? resp.result : "unknown"));
+                    window.downie.reportError("pCloud rejected remote upload: " + msg);
+                    return;
+                }
+            } catch(e) {
+                window.downie.reportError("Invalid JSON response from cloud bridge for pCloud upload.");
+                return;
+            }
         } else {
-            window.downie.reportError("pCloud remote upload failed via bridge (status " + xhr.status + ").");
+            var errDetail = "";
+            try {
+                var errObj = JSON.parse(xhr.responseText);
+                errDetail = errObj.error ? (": " + errObj.error) : "";
+            } catch(e) {}
+            window.downie.reportError("pCloud remote upload failed via bridge (status " + xhr.status + errDetail + ").");
         }
     };
 
@@ -70,12 +88,17 @@
         window.downie.reportError("pCloud remote upload request timed out connecting to local bridge.");
     };
 
-    var payload = JSON.stringify({
+    var userToken = window.localStorage.getItem("pcloud_access_token") || "";
+    var payloadObj = {
         "provider": "pcloud",
         "url": mediaURL,
         "folder": "/Downloads",
         "title": title
-    });
+    };
+    if (userToken) {
+        payloadObj["token"] = userToken;
+    }
+    var payload = JSON.stringify(payloadObj);
 
     xhr.send(payload);
 })();
@@ -97,7 +120,7 @@
 	<key>resourceDetectionScope</key>
 	<string>fullURL</string>
 	<key>urlRegex</key>
-	<string>^https?://([a-zA-Z0-9-]+\.)?pcloud\.(com|ch)/.*$</string>
+	<string>^https?://([a-zA-Z0-9-]+\.)?pcloud\.(com|ch|link)/.*$</string>
 	<key>userAgent</key>
 	<string>Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15</string>
 	<key>version</key>

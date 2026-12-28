@@ -37,8 +37,9 @@ var NOTIFY_ON_DISPATCH = true;
     if (!downloadURL && link.getContentUrl) downloadURL = link.getContentUrl();
 
     function sanitizeFilename(name) {
-        if (!name || typeof name !== "string") return "download.bin";
-        var clean = name.replace(/\\/g, "/");
+        var str = String(name || "").trim();
+        if (!str) return "download.bin";
+        var clean = str.replace(/\\/g, "/");
         clean = clean.substring(clean.lastIndexOf("/") + 1);
         while (clean.indexOf("..") !== -1) {
             clean = clean.replace(/\.\./g, "");

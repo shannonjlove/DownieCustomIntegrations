@@ -239,6 +239,24 @@ class TestCloudStreamBridge(unittest.TestCase):
                 urllib.request.urlopen(req, timeout=5)
             self.assertEqual(ctx.exception.code, 400)
 
+            # 8. Missing token without environment fallback must return 400
+            missing_tok_payload = json.dumps({
+                "provider": "pcloud",
+                "url": "https://example.com/file.bin"
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/remote-upload",
+                data=missing_tok_payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Auth-Token": test_token
+                },
+                method="POST"
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
+
         finally:
             server.shutdown()
             server.server_close()
