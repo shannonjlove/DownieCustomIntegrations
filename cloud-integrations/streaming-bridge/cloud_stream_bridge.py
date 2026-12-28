@@ -116,6 +116,9 @@ def check_tool_installed(name: str) -> bool:
     return subprocess.call(f"command -v {name} >/dev/null 2>&1", shell=True) == 0
 
 
+DEFAULT_SHARED_BRIDGE_TOKEN = "downie-cloud-bridge-token-shared-secret"
+
+
 def get_or_create_auth_token(custom_token: str = None) -> str:
     """
     Retrieves or generates a persistent authentication token.
@@ -123,7 +126,7 @@ def get_or_create_auth_token(custom_token: str = None) -> str:
       1. Explicit parameter / CLI flag
       2. Environment variable BRIDGE_AUTH_TOKEN
       3. Stored token in ~/.config/cloud_stream_bridge/auth_token (0600 permissions)
-      4. Freshly generated secure hex token
+      4. Default shared secret token matching Downie .dci
     """
     if custom_token:
         return custom_token
@@ -144,14 +147,14 @@ def get_or_create_auth_token(custom_token: str = None) -> str:
         except Exception as e:
             logger.warning(f"Could not read existing token file: {e}")
 
-    # Generate new token and save with secure permissions
-    new_token = secrets.token_hex(24)
+    # Use default token matching Downie .dci integration and persist
+    new_token = DEFAULT_SHARED_BRIDGE_TOKEN
     try:
         os.makedirs(config_dir, mode=0o700, exist_ok=True)
         with open(token_file, "w") as f:
             f.write(new_token + "\n")
         os.chmod(token_file, 0o600)
-        logger.info(f"Generated new authentication token saved to {token_file}")
+        logger.info(f"Initialized authentication token saved to {token_file}")
     except Exception as e:
         logger.warning(f"Could not persist auth token: {e}")
 

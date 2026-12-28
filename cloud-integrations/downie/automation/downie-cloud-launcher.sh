@@ -27,18 +27,46 @@ fi
 # Verify the cloud mount is actively mounted to prevent writing to local disk accidentally
 check_mounted() {
   local target="$1"
-  # Check if target is a mountpoint or contained within a mounted filesystem
-  if command -v mountpoint &>/dev/null && mountpoint -q "$target"; then
+  if [[ "$ALLOW_UNMOUNTED" == "true" ]]; then
     return 0
   fi
-  if mount 2>/dev/null | grep -F " on ${target%%/Downloads*}" >/dev/null; then
-    return 0
-  fi
-  if mount 2>/dev/null | grep -F "${target}" >/dev/null; then
-    return 0
-  fi
-  if [[ -d "$target" && "$ALLOW_UNMOUNTED" == "true" ]]; then
-    return 0
+
+  # Find the closest existing ancestor directory for target
+  local check_dir="$target"
+  while [[ ! -d "$check_dir" && "$check_dir" != "/" && "$check_dir" != "." ]]; do
+    check_dir="$(dirname "$check_dir")"
+  done
+
+  # On macOS, check against mount points reported by mount or df
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    # 1. Direct volume prefix check (/Volumes/<volname>)
+    if [[ "$target" =~ ^/Volumes/([^/]+) ]]; then
+      local vol_path="/Volumes/${BASH_REMATCH[1]}"
+      if mount 2>/dev/null | grep -E " on ${vol_path}( |$)" >/dev/null; then
+        return 0
+      fi
+    fi
+    # 2. Check if filesystem differs from root (/)
+    if [[ -d "$check_dir" ]]; then
+      local dir_dev root_dev
+      dir_dev="$(df -P "$check_dir" 2>/dev/null | awk 'NR==2 {print $1}')"
+      root_dev="$(df -P "/" 2>/dev/null | awk 'NR==2 {print $1}')"
+      if [[ -n "$dir_dev" && "$dir_dev" != "$root_dev" ]]; then
+        return 0
+      fi
+    fi
+  else
+    # On Linux / other Unix
+    if command -v mountpoint &>/dev/null && mountpoint -q "$check_dir"; then
+      return 0
+    fi
+    # Check if target is on a mounted filesystem other than root
+    local target_dev root_dev
+    target_dev="$(df -P "$check_dir" 2>/dev/null | awk 'NR==2 {print $1}')"
+    root_dev="$(df -P "/" 2>/dev/null | awk 'NR==2 {print $1}')"
+    if [[ -n "$target_dev" && "$target_dev" != "$root_dev" ]]; then
+      return 0
+    fi
   fi
   return 1
 }

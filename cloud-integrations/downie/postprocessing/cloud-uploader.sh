@@ -85,8 +85,9 @@ if [[ -n "$BANDWIDTH_LIMIT" ]]; then
 fi
 
 # Check if file with same name already exists on remote to avoid silent overwrite
+# Use fixed-string exact-line matching to prevent regex interpretation of special characters
 REMOTE_FILENAME="$FILENAME"
-if rclone lsf "${REMOTE_TARGET}/${REMOTE_FILENAME}" 2>/dev/null | grep -q "^${REMOTE_FILENAME}$"; then
+if rclone lsf "${REMOTE_TARGET}" 2>/dev/null | grep -F -x -q "${REMOTE_FILENAME}"; then
   TIMESTAMP="$(date +%s)"
   EXT="${FILENAME##*.}"
   BASE="${FILENAME%.*}"
@@ -100,17 +101,17 @@ fi
 
 echo "downie_progress(0.20, Uploading to ${REMOTE_TARGET%%:*})"
 
-# Execute rclone and parse live progress into Downie progress format
-# rclone stats line: "   12.5 MiB / 100 MiB, 12%, 4.5 MiB/s, ETA 19s"
+# Execute rclone in pipeline and parse live progress into Downie progress format
+# Capture rclone's exit status via PIPESTATUS[0] so command failures are not masked
 set +e
-while IFS= read -r line; do
+rclone copyto "$FILE_PATH" "${REMOTE_TARGET}/${REMOTE_FILENAME}" "${RCLONE_FLAGS[@]}" 2>&1 | while IFS= read -r line; do
   if [[ "$line" =~ ([0-9]+)% ]]; then
     pct="${BASH_REMATCH[1]}"
     frac=$(awk "BEGIN {printf \"%.2f\", 0.20 + ($pct / 100.0) * 0.75}")
     echo "downie_progress(${frac}, Uploading: ${pct}%)"
   fi
-done < <(rclone copyto "$FILE_PATH" "${REMOTE_TARGET}/${REMOTE_FILENAME}" "${RCLONE_FLAGS[@]}" 2>&1)
-rclone_status=$?
+done
+rclone_status="${PIPESTATUS[0]}"
 set -e
 
 UPLOAD_SUCCESS=false

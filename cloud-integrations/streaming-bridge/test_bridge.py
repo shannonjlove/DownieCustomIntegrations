@@ -213,6 +213,26 @@ class TestCloudStreamBridge(unittest.TestCase):
                 self.assertEqual(res_data["status"], "streaming_started")
                 self.assertEqual(res_data["filename"], "my_video.mp4")
 
+            # 7. Untrusted api_host in /remote-upload must be rejected (400)
+            ssrf_payload = json.dumps({
+                "provider": "pcloud",
+                "url": "https://example.com/file.bin",
+                "token": "valid_token",
+                "api_host": "attacker-controlled-host.com"
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/remote-upload",
+                data=ssrf_payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Auth-Token": test_token
+                },
+                method="POST"
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
+
         finally:
             server.shutdown()
             server.server_close()

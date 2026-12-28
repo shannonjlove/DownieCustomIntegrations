@@ -70,22 +70,29 @@
 
     window.downie.log("[CloudStream] Found stream URL: " + streamURL);
 
-    // Derive sanitized filename from title if URL has no file extension
-    var cleanTitle = title.replace(/[^a-zA-Z0-9_\-\. ]/g, "").trim().replace(/\s+/g, "_");
-    var derivedFilename = cleanTitle;
-    if (!/\.(mp4|mkv|webm|mp3|m4a|zip|tar|gz|bin)$/i.test(derivedFilename)) {
-        derivedFilename = cleanTitle ? (cleanTitle + ".mp4") : "download.mp4";
+    // 4. Inspect stream URL path for media extension (.webm, .mkv, .mp4, etc.)
+    var streamExt = "mp4";
+    var cleanUrl = streamURL.split("?")[0].split("#")[0];
+    var extMatch = cleanUrl.match(/\.(mp4|mkv|webm|mov|avi|flv|ts|mp3|m4a|aac|wav|ogg)$/i);
+    if (extMatch) {
+        streamExt = extMatch[1].toLowerCase();
     }
 
-    // 4. Offload to local Cloud Stream Bridge daemon (Option D)
+    var cleanTitle = title.replace(/[^a-zA-Z0-9_\-\. ]/g, "").trim().replace(/\s+/g, "_");
+    var derivedFilename = cleanTitle;
+    if (!new RegExp("\\." + streamExt + "$", "i").test(derivedFilename)) {
+        derivedFilename = cleanTitle ? (cleanTitle + "." + streamExt) : ("download." + streamExt);
+    }
+
+    // 5. Offload to local Cloud Stream Bridge daemon (Option D)
+    var DEFAULT_BRIDGE_TOKEN = "downie-cloud-bridge-token-shared-secret";
     var bridgeEndpoint = "http://127.0.0.1:8765/stream";
-    var bridgeToken = window.localStorage.getItem("cloud_bridge_token") || "";
+    var bridgeToken = window.localStorage.getItem("cloud_bridge_token") || DEFAULT_BRIDGE_TOKEN;
+
     var xhr = new XMLHttpRequest();
     xhr.open("POST", bridgeEndpoint, true);
     xhr.setRequestHeader("Content-Type", "application/json");
-    if (bridgeToken) {
-        xhr.setRequestHeader("X-Auth-Token", bridgeToken);
-    }
+    xhr.setRequestHeader("X-Auth-Token", bridgeToken);
     xhr.timeout = 1800000;
 
     xhr.onload = function() {
@@ -99,19 +106,16 @@
             window.downie.reportDownload(receipt);
             window.downie.reportDone();
         } else {
-            window.downie.log("[CloudStream] Bridge returned status " + xhr.status + ". Falling back to Downie native download.");
-            fallbackToDownie();
+            window.downie.reportError("Cloud stream bridge returned error HTTP " + xhr.status + ". Aborting to prevent local storage duplication.");
         }
     };
 
     xhr.onerror = function() {
-        window.downie.log("[CloudStream] Bridge daemon not running at 127.0.0.1:8765. Falling back to Downie native download.");
-        fallbackToDownie();
+        window.downie.reportError("Cloud stream bridge not responding at 127.0.0.1:8765. Verify the bridge daemon is running.");
     };
 
     xhr.ontimeout = function() {
-        window.downie.log("[CloudStream] Bridge timeout. Falling back to Downie native download.");
-        fallbackToDownie();
+        window.downie.reportError("Cloud stream bridge timed out while streaming to cloud storage.");
     };
 
     var payload = JSON.stringify({
@@ -124,15 +128,6 @@
     });
 
     xhr.send(payload);
-
-    function fallbackToDownie() {
-        var download = {
-            "title": title,
-            "url": streamURL
-        };
-        window.downie.reportDownload(download);
-        window.downie.reportDone();
-    }
 })();
 </string>
 	<key>executionType</key>
@@ -156,6 +151,6 @@
 	<key>userAgent</key>
 	<string>Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15</string>
 	<key>version</key>
-	<string>1.0.1</string>
+	<string>1.0.2</string>
 </dict>
 </plist>
