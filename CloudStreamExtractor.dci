@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>code</key>
+	<string>// ==============================================================================
+// CloudStreamExtractor.dci - Downie Custom Integration for Cloud Offload
+// ==============================================================================
+// Runs inside Downie's internal WebKit context.
+// Intercepts the media stream / download URL, then reports it to Downie using
+// native Downie APIs. Downie routes the download directly to cloud storage via:
+//   - Option A: Downie destination set to /Volumes/Cloud-pcloud (or /Volumes/DownieRAMDisk)
+//   - Option C: Downie Custom Postprocessing (cloud-uploader.sh)
+//
+// Security Design:
+// - Does NOT embed or expose local bridge authentication tokens in page context.
+// - Does NOT make loopback requests from untrusted webpage JavaScript.
+// - All cloud transfers run with local operating system privileges via postprocessing.
+
+(function() {
+    window.downie.log("[CloudStream] Initiating media stream extractor...");
+
+    // Helper to validate streamable HTTP/HTTPS URLs (disallowing blob: or data: URIs)
+    function isStreamableURL(u) {
+        if (!u || typeof u !== "string") return false;
+        var trimmed = u.trim();
+        return (trimmed.indexOf("http://") === 0 || trimmed.indexOf("https://") === 0);
+    }
+
+    var title = document.title || "Cloud Download";
+    var streamURL = null;
+
+    // 1. Check HTML5 video elements and source tags
+    var video = document.querySelector('video');
+    if (video) {
+        if (isStreamableURL(video.src)) {
+            streamURL = video.src;
+        } else {
+            var sources = video.querySelectorAll('source');
+            for (var s = 0; s &lt; sources.length; s++) {
+                if (isStreamableURL(sources[s].src)) {
+                    streamURL = sources[s].src;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Check schema.org / JSON-LD
+    if (!streamURL) {
+        var scripts = document.querySelectorAll('script[type="application/ld+json"]');
+        for (var i = 0; i &lt; scripts.length; i++) {
+            try {
+                var data = JSON.parse(scripts[i].innerText);
+                if (isStreamableURL(data.contentUrl)) {
+                    streamURL = data.contentUrl;
+                    if (data.name) title = data.name;
+                    break;
+                }
+            } catch(e) {}
+        }
+    }
+
+    // 3. Check OpenGraph / Twitter video tags
+    if (!streamURL) {
+        var ogVideo = document.querySelector('meta[property="og:video"], meta[name="twitter:player:stream"]');
+        if (ogVideo &amp;&amp; isStreamableURL(ogVideo.content)) {
+            streamURL = ogVideo.content;
+        }
+    }
+
+    if (!streamURL) {
+        window.downie.reportError("Could not detect a streamable HTTP/HTTPS media URL on this page (ignoring local blob/data streams).");
+        return;
+    }
+
+    window.downie.log("[CloudStream] Found stream URL: " + streamURL);
+
+    // 4. Inspect stream URL path for media extension (.webm, .mkv, .mp4, etc.)
+    var streamExt = "mp4";
+    var cleanUrl = streamURL.split("?")[0].split("#")[0];
+    var extMatch = cleanUrl.match(/\.(mp4|mkv|webm|mov|avi|flv|ts|mp3|m4a|aac|wav|ogg)$/i);
+    if (extMatch) {
+        streamExt = extMatch[1].toLowerCase();
+    }
+
+    var RECOGNIZED_MEDIA_EXT = /\.(mp4|mkv|webm|mov|avi|flv|ts|mp3|m4a|aac|wav|ogg)$/i;
+    var cleanTitle = title.replace(/[^a-zA-Z0-9_\-\. ]/g, "").trim().replace(/\s+/g, "_");
+    var derivedFilename = cleanTitle;
+    if (RECOGNIZED_MEDIA_EXT.test(derivedFilename)) {
+        // Avoid duplicate extensions (e.g. clip.mkv.mp4)
+        derivedFilename = derivedFilename.replace(RECOGNIZED_MEDIA_EXT, "");
+    }
+    derivedFilename = derivedFilename ? (derivedFilename + "." + streamExt) : ("download." + streamExt);
+
+    // 5. Report download to Downie
+    // Downie handles downloading to RAM disk / cloud mount and executes cloud-uploader.sh
+    window.downie.log("[CloudStream] Handing extracted stream to Downie for cloud offload: " + derivedFilename);
+    var download = {
+        "title": derivedFilename,
+        "url": streamURL
+    };
+    window.downie.reportDownload(download);
+    window.downie.reportDone();
+})();
+</string>
+	<key>executionType</key>
+	<string>javaScript</string>
+	<key>identifier</key>
+	<string>B9E31201-1C25-4F5A-8B1E-7D4C82A51902</string>
+	<key>isFromOnlineRegistry</key>
+	<false/>
+	<key>name</key>
+	<string>Cloud Stream Direct Extractor</string>
+	<key>postLoadDelay</key>
+	<integer>1</integer>
+	<key>resourceDetectionMatch</key>
+	<string></string>
+	<key>resourceDetectionMatching</key>
+	<string>literal</string>
+	<key>resourceDetectionScope</key>
+	<string>fullURL</string>
+	<key>urlRegex</key>
+	<string>^https?://([a-zA-Z0-9-]+\.)?stream-example\.(com|org|net)/.*$</string>
+	<key>userAgent</key>
+	<string>Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15</string>
+	<key>version</key>
+	<string>1.0.3</string>
+</dict>
+</plist>

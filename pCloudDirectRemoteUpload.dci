@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>code</key>
+	<string>// ==============================================================================
+// pCloudDirectRemoteUpload.dci - Downie Custom Integration for pCloud Shares
+// ==============================================================================
+// Extracts direct media/file links from pCloud public sharing links (u.pcloud.link,
+// my.pcloud.com, e.pcloud.link, etc.) and delegates download directly to Downie.
+//
+// Security Architecture:
+// - Operates purely through native Downie APIs without exposing credentials in page JS.
+// - Downie routes the download directly into cloud mounts (/Volumes/Cloud-pcloud)
+//   or an in-memory RAM disk buffer (/Volumes/DownieRAMDisk) without consuming SSD space.
+// - For purely server-to-server remote upload via pCloud API (Option B), use the
+//   trusted CLI tool (cloud-integrations/pcloud/pcloud-remote-upload.sh) or JDownloader.
+
+(function() {
+    window.downie.log("[pCloud] Inspecting page for direct download link...");
+
+    function isStreamableURL(u) {
+        if (!u || typeof u !== "string") return false;
+        var trimmed = u.trim();
+        return (trimmed.indexOf("http://") === 0 || trimmed.indexOf("https://") === 0);
+    }
+
+    var title = document.title || "pCloud Media";
+    var mediaURL = null;
+
+    // 1. Check HTML5 video elements and source tags
+    var video = document.querySelector('video');
+    if (video) {
+        if (isStreamableURL(video.src)) {
+            mediaURL = video.src;
+        } else {
+            var sources = video.querySelectorAll('source');
+            for (var s = 0; s &lt; sources.length; s++) {
+                if (isStreamableURL(sources[s].src)) {
+                    mediaURL = sources[s].src;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Check OpenGraph / Twitter video tags
+    if (!mediaURL) {
+        var og = document.querySelector('meta[property="og:video"], meta[name="twitter:player:stream"]');
+        if (og &amp;&amp; isStreamableURL(og.content)) mediaURL = og.content;
+    }
+
+    // 3. Check pCloud direct download buttons / anchors
+    if (!mediaURL) {
+        var downloadBtn = document.querySelector('a[download], a.download-button, a[href*="/publink/download"]');
+        if (downloadBtn &amp;&amp; isStreamableURL(downloadBtn.href)) {
+            mediaURL = downloadBtn.href;
+        }
+    }
+
+    if (!mediaURL) {
+        window.downie.reportError("Could not detect a streamable HTTP/HTTPS media link on this pCloud page.");
+        return;
+    }
+
+    // Derive clean filename
+    var cleanTitle = title.replace(/[^a-zA-Z0-9_\-\. ]/g, "").trim().replace(/\s+/g, "_");
+
+    window.downie.log("[pCloud] Reporting extracted media link to Downie: " + mediaURL);
+    var download = {
+        "title": cleanTitle || "pCloud_Download",
+        "url": mediaURL
+    };
+    window.downie.reportDownload(download);
+    window.downie.reportDone();
+})();
+</string>
+	<key>executionType</key>
+	<string>javaScript</string>
+	<key>identifier</key>
+	<string>A1C3E4F6-7B8D-4E9A-8F12-3D5C6E7F8A9B</string>
+	<key>isFromOnlineRegistry</key>
+	<false/>
+	<key>name</key>
+	<string>pCloud Direct Remote Upload</string>
+	<key>postLoadDelay</key>
+	<integer>1</integer>
+	<key>resourceDetectionMatch</key>
+	<string></string>
+	<key>resourceDetectionMatching</key>
+	<string>literal</string>
+	<key>resourceDetectionScope</key>
+	<string>fullURL</string>
+	<key>urlRegex</key>
+	<string>^https?://([a-zA-Z0-9-]+\.)?pcloud\.(com|ch|link)/.*$</string>
+	<key>userAgent</key>
+	<string>Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15</string>
+	<key>version</key>
+	<string>1.0.2</string>
+</dict>
+</plist>

@@ -1,0 +1,27 @@
+# ==============================================================================
+# JDownloader 2 Folderwatch Crawljob Template
+# Place .crawljob files in your JDownloader/folderwatch directory.
+# JDownloader will automatically import, configure, and start the download
+# directly targeting your cloud storage mount without local disk consumption.
+# ==============================================================================
+
+# Target direct download or sharing URL
+text=https://example.com/sample-file.zip
+
+# Cloud Mount Destination Folder (Points to your rclone or WebDAV mount)
+downloadFolder=/Volumes/Cloud-pcloud/Downloads
+
+# Package name in JDownloader
+packageName=CloudImports
+
+# Auto-start download immediately upon crawljob detection
+autoStart=TRUE
+
+# Disable automatic archive extraction (prevents local extraction and disk space explosion)
+extractAfterDownload=FALSE
+
+# Allow crawljob settings to take precedence over Packagizer defaults
+overwritePackagizerEnabled=TRUE
+
+# Optional custom file name
+# forcedFileName=custom_filename.mp4

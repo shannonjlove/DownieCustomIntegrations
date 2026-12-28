@@ -1,0 +1,59 @@
+# Rclone Configuration Template for Direct-to-Cloud Download Integrations
+# Place this configuration (or append desired sections) in:
+#   macOS: ~/.config/rclone/rclone.conf
+#   Linux: ~/.config/rclone/rclone.conf
+#   Windows: %APPDATA%/rclone/rclone.conf
+
+# ==============================================================================
+# 1. pCloud Configuration
+# ==============================================================================
+# Run 'rclone config' and select 'pcloud' or fill in credentials below.
+# For EU accounts, set hostname = api.pcloud.com (or eapi.pcloud.com for EU data center)
+[pcloud]
+type = pcloud
+hostname = api.pcloud.com
+# token is generated via 'rclone config' OAuth or can be obtained from pCloud Developer Portal
+# token = {"access_token":"YOUR_OAUTH_TOKEN","token_type":"bearer","expiry":"..."}
+
+# ==============================================================================
+# 2. Koofr Configuration
+# ==============================================================================
+# Koofr supports both native API and WebDAV. The native API backend is recommended
+# for higher throughput and multi-threaded transfers.
+[koofr]
+type = koofr
+endpoint = https://app.koofr.net
+user = your-email@example.com
+# password must be an application password generated in Koofr Preferences > Password
+# obfuscate using: rclone obscure "your-app-password"
+password = YOUR_OBSCURED_PASSWORD
+# Optional mount ID (defaults to primary)
+mountid = primary
+
+# ==============================================================================
+# 3. Dropbox Configuration
+# ==============================================================================
+[dropbox]
+type = dropbox
+# Generated via 'rclone config' OAuth
+# token = {"access_token":"YOUR_ACCESS_TOKEN","token_type":"bearer","refresh_token":"...","expiry":"..."}
+
+# ==============================================================================
+# 4. Mega Configuration
+# ==============================================================================
+# Note: Mega is end-to-end encrypted; transfers require client-side encryption/decryption.
+[mega]
+type = mega
+user = your-email@example.com
+# obfuscate using: rclone obscure "your-mega-password"
+pass = YOUR_OBSCURED_PASSWORD
+
+# ==============================================================================
+# 5. Generic WebDAV Configuration (Nextcloud, OwnCloud, Box, NAS, etc.)
+# ==============================================================================
+[webdav]
+type = webdav
+url = https://webdav.example.com/remote.php/webdav/
+vendor = other
+user = your-username
+pass = YOUR_OBSCURED_PASSWORD

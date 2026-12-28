@@ -82,5 +82,45 @@
 		<key>version</key>
 		<string>1.0.1</string>
 	</dict>
+	<dict>
+		<key>comment</key>
+		<string>Extracts stream and offloads directly to cloud storage via local bridge</string>
+		<key>host</key>
+		<string>stream-example.com</string>
+		<key>integrationFileName</key>
+		<string>CloudStreamExtractor.dci</string>
+		<key>integrationUUID</key>
+		<string>B9E31201-1C25-4F5A-8B1E-7D4C82A51902</string>
+		<key>lastUpdateDateString</key>
+		<string>2026-12-28</string>
+		<key>name</key>
+		<string>Cloud Stream Direct Extractor</string>
+		<key>sampleLink</key>
+		<string>https://stream-example.com/videos/sample-video</string>
+		<key>supportedURLRegex</key>
+		<string>^https?://([a-zA-Z0-9-]+\.)?stream-example\.(com|org|net)/.*$</string>
+		<key>version</key>
+		<string>1.0.3</string>
+	</dict>
+	<dict>
+		<key>comment</key>
+		<string>Direct server-side remote upload to pCloud API without local disk consumption</string>
+		<key>host</key>
+		<string>pcloud-remote</string>
+		<key>integrationFileName</key>
+		<string>pCloudDirectRemoteUpload.dci</string>
+		<key>integrationUUID</key>
+		<string>A1C3E4F6-7B8D-4E9A-8F12-3D5C6E7F8A9B</string>
+		<key>lastUpdateDateString</key>
+		<string>2026-12-28</string>
+		<key>name</key>
+		<string>pCloud Direct Remote Upload</string>
+		<key>sampleLink</key>
+		<string>https://my.pcloud.com/publink/show?code=sample</string>
+		<key>supportedURLRegex</key>
+		<string>^https?://([a-zA-Z0-9-]+\.)?pcloud\.(com|ch|link)/.*$</string>
+		<key>version</key>
+		<string>1.0.1</string>
+	</dict>
 </array>
 </plist>
