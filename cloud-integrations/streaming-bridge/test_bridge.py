@@ -43,6 +43,15 @@ class TestCloudStreamBridge(unittest.TestCase):
         self.assertEqual(sanitize_filename(".hidden"), "hidden")
         self.assertEqual(sanitize_filename(""), "download.bin")
 
+    def test_ssrf_validation(self):
+        from cloud_stream_bridge import is_private_or_loopback_url
+        self.assertTrue(is_private_or_loopback_url("http://127.0.0.1:8080/test"))
+        self.assertTrue(is_private_or_loopback_url("http://localhost/test"))
+        self.assertTrue(is_private_or_loopback_url("http://169.254.169.254/latest/meta-data/"))
+        self.assertTrue(is_private_or_loopback_url("http://10.0.0.1/internal.mp4"))
+        self.assertTrue(is_private_or_loopback_url("http://192.168.1.1/stream.m3u8"))
+        self.assertTrue(is_private_or_loopback_url("http://metadata.google.internal/computeMetadata/v1/"))
+
     def test_validate_url(self):
         from cloud_stream_bridge import validate_url, get_or_create_auth_token
         self.assertTrue(validate_url("https://example.com/video.mp4"))
@@ -270,6 +279,24 @@ class TestCloudStreamBridge(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 400)
             finally:
                 os.environ.update(saved_tokens)
+
+            # 9. SSRF target (e.g. metadata service or loopback) in /stream must be rejected (400)
+            ssrf_stream_payload = json.dumps({
+                "url": "http://169.254.169.254/latest/meta-data/",
+                "remote": "pcloud:Downloads"
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/stream",
+                data=ssrf_stream_payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Auth-Token": test_token
+                },
+                method="POST"
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
 
         finally:
             server.shutdown()

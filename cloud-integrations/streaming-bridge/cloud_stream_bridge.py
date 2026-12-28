@@ -30,6 +30,8 @@ import argparse
 import logging
 import subprocess
 import threading
+import socket
+import ipaddress
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -70,6 +72,52 @@ def validate_url(url: str) -> bool:
     if trimmed.startswith("-"):
         return False
     return trimmed.startswith("http://") or trimmed.startswith("https://")
+
+
+BLOCKED_NETWORKS = [
+    ipaddress.ip_network("127.0.0.0/8"),       # IPv4 loopback
+    ipaddress.ip_network("10.0.0.0/8"),        # RFC 1918 private
+    ipaddress.ip_network("172.16.0.0/12"),     # RFC 1918 private
+    ipaddress.ip_network("192.168.0.0/16"),    # RFC 1918 private
+    ipaddress.ip_network("169.254.0.0/16"),    # Link-local / Cloud metadata (AWS, GCP, Azure, etc.)
+    ipaddress.ip_network("0.0.0.0/8"),         # Broadcast / current network
+    ipaddress.ip_network("224.0.0.0/4"),       # Multicast
+    ipaddress.ip_network("::1/128"),           # IPv6 loopback
+    ipaddress.ip_network("fc00::/7"),          # IPv6 ULA
+    ipaddress.ip_network("fe80::/10"),         # IPv6 link-local
+]
+
+
+def is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Check if IP falls within blocked private, loopback, or metadata CIDRs."""
+    return any(ip in net for net in BLOCKED_NETWORKS)
+
+
+def is_private_or_loopback_url(url: str) -> bool:
+    """Anti-SSRF: Checks if the URL targets localhost, private RFC1918 IP, link-local, or cloud metadata."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        hostname = parsed.hostname
+        if not hostname:
+            return True
+        hostname_lower = hostname.lower()
+        if hostname_lower in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "metadata.google.internal"):
+            return True
+        try:
+            ip = ipaddress.ip_address(hostname)
+            return is_blocked_ip(ip)
+        except ValueError:
+            try:
+                resolved = socket.getaddrinfo(hostname, None)
+                for entry in resolved:
+                    ip = ipaddress.ip_address(entry[4][0])
+                    if is_blocked_ip(ip):
+                        return True
+            except (socket.gaierror, ValueError):
+                pass
+        return False
+    except Exception:
+        return True
 
 
 def get_filename_from_url(url: str, default_prefix: str = "media", default_ext: str = "mp4") -> str:
@@ -395,6 +443,7 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
     default_remote = "pcloud:Downloads"
     auth_token = None
     allow_local_filesystem = False # Set True only in test environments
+    allow_private_targets = False  # Set True only in isolated test environments
 
     def _is_allowed_origin(self, origin: str) -> bool:
         """Only allow loopback / localhost origins."""
@@ -480,6 +529,10 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "Invalid or missing 'url' parameter: must start with http:// or https:// and cannot start with '-'"})
                 return
 
+            if not self.allow_private_targets and is_private_or_loopback_url(url):
+                self._send_json(400, {"error": "Forbidden target: cannot stream from localhost, private RFC1918 networks, or cloud metadata endpoints"})
+                return
+
             remote = req_data.get("remote", self.default_remote)
             if not self.allow_local_filesystem and not validate_rclone_remote(remote):
                 self._send_json(400, {
@@ -534,6 +587,10 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
 
             if not url or not validate_url(url):
                 self._send_json(400, {"error": "Invalid or missing 'url' parameter: must start with http:// or https:// and cannot start with '-'"})
+                return
+
+            if not self.allow_private_targets and is_private_or_loopback_url(url):
+                self._send_json(400, {"error": "Forbidden target: cannot fetch from localhost, private RFC1918 networks, or cloud metadata endpoints"})
                 return
 
             # If token not in request body, load from environment or per-user configuration file

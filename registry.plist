@@ -86,7 +86,7 @@
 		<key>comment</key>
 		<string>Extracts stream and offloads directly to cloud storage via local bridge</string>
 		<key>host</key>
-		<string>cloud-offload</string>
+		<string>stream-example.com</string>
 		<key>integrationFileName</key>
 		<string>CloudStreamExtractor.dci</string>
 		<key>integrationUUID</key>
@@ -96,11 +96,11 @@
 		<key>name</key>
 		<string>Cloud Stream Direct Extractor</string>
 		<key>sampleLink</key>
-		<string>https://example.com/direct-stream/sample-video</string>
+		<string>https://stream-example.com/videos/sample-video</string>
 		<key>supportedURLRegex</key>
-		<string>^https?://.*(direct-stream|cloud-offload).*$</string>
+		<string>^https?://([a-zA-Z0-9-]+\.)?stream-example\.(com|org|net)/.*$</string>
 		<key>version</key>
-		<string>1.0.0</string>
+		<string>1.0.3</string>
 	</dict>
 	<dict>
 		<key>comment</key>
