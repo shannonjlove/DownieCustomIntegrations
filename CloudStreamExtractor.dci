@@ -78,16 +78,19 @@
         streamExt = extMatch[1].toLowerCase();
     }
 
+    var RECOGNIZED_MEDIA_EXT = /\.(mp4|mkv|webm|mov|avi|flv|ts|mp3|m4a|aac|wav|ogg)$/i;
     var cleanTitle = title.replace(/[^a-zA-Z0-9_\-\. ]/g, "").trim().replace(/\s+/g, "_");
     var derivedFilename = cleanTitle;
-    if (!new RegExp("\\." + streamExt + "$", "i").test(derivedFilename)) {
-        derivedFilename = cleanTitle ? (cleanTitle + "." + streamExt) : ("download." + streamExt);
+    if (RECOGNIZED_MEDIA_EXT.test(derivedFilename)) {
+        // Avoid duplicate extensions (e.g. clip.mkv.mp4)
+        derivedFilename = derivedFilename.replace(RECOGNIZED_MEDIA_EXT, "");
     }
+    derivedFilename = derivedFilename ? (derivedFilename + "." + streamExt) : ("download." + streamExt);
 
     // 5. Offload to local Cloud Stream Bridge daemon (Option D)
-    var DEFAULT_BRIDGE_TOKEN = "downie-cloud-bridge-token-shared-secret";
+    // Configure bridge token matching ~/.config/cloud_stream_bridge/auth_token
     var bridgeEndpoint = "http://127.0.0.1:8765/stream";
-    var bridgeToken = window.localStorage.getItem("cloud_bridge_token") || DEFAULT_BRIDGE_TOKEN;
+    var bridgeToken = window.localStorage.getItem("cloud_bridge_token") || "PASTE_YOUR_BRIDGE_TOKEN_HERE";
 
     var xhr = new XMLHttpRequest();
     xhr.open("POST", bridgeEndpoint, true);

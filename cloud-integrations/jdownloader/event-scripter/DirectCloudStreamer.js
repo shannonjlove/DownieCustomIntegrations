@@ -36,14 +36,26 @@ var NOTIFY_ON_DISPATCH = true;
     if (!downloadURL && link.getPluginURL) downloadURL = link.getPluginURL();
     if (!downloadURL && link.getContentUrl) downloadURL = link.getContentUrl();
 
-    var fileName = link.getName();
+    function sanitizeFilename(name) {
+        if (!name || typeof name !== "string") return "download.bin";
+        var clean = name.replace(/\\/g, "/");
+        clean = clean.substring(clean.lastIndexOf("/") + 1);
+        while (clean.indexOf("..") !== -1) {
+            clean = clean.replace(/\.\./g, "");
+        }
+        clean = clean.replace(/[/\\:*?"<>|]/g, "_").trim();
+        clean = clean.replace(/^\.+/, "");
+        return clean.length > 0 ? clean : "download.bin";
+    }
+
+    var safeFileName = sanitizeFilename(link.getName());
 
     if (!downloadURL || downloadURL.indexOf("http") !== 0) {
         log("[DirectCloudStreamer] Invalid download URL, letting JDownloader handle locally: " + downloadURL);
         return;
     }
 
-    log("[DirectCloudStreamer] Intercepting: " + fileName + " (" + downloadURL + ")");
+    log("[DirectCloudStreamer] Intercepting: " + safeFileName + " (" + downloadURL + ")");
 
     // Mark as offloaded to prevent recursion
     link.setProperty("cloud_offloaded", true);
@@ -68,24 +80,24 @@ var NOTIFY_ON_DISPATCH = true;
     var rcloneExecutable = resolveRClone();
 
     // Prepare rclone command arguments:
-    // When explicit filename is provided in destination, omit --auto-filename to avoid argument conflict
-    var targetDestination = CLOUD_REMOTE + "/" + fileName;
+    // Destination is strictly sanitized and omits --header-filename to prevent server header override
+    var targetDestination = CLOUD_REMOTE.replace(/\/+$/, "") + "/" + safeFileName;
 
     log("[DirectCloudStreamer] Spawning " + rcloneExecutable + " copyurl -> " + targetDestination);
 
     callAsync(function(exitCode, stdOut, errOut) {
         if (exitCode === 0) {
-            log("[DirectCloudStreamer] Successfully streamed " + fileName + " to " + CLOUD_REMOTE);
+            log("[DirectCloudStreamer] Successfully streamed " + safeFileName + " to " + CLOUD_REMOTE);
         } else {
-            log("[DirectCloudStreamer] Error streaming " + fileName + " (exit code " + exitCode + "): " + errOut);
+            log("[DirectCloudStreamer] Error streaming " + safeFileName + " (exit code " + exitCode + "): " + errOut);
             // Re-enable in JDownloader if cloud offload failed
             link.setSkipped(false);
             link.setProperty("cloud_offloaded", false);
             link.setComment("Cloud stream failed (code " + exitCode + "), restored for local retry");
         }
-    }, rcloneExecutable, "copyurl", downloadURL, targetDestination, "--header-filename");
+    }, rcloneExecutable, "copyurl", downloadURL, targetDestination);
 
     if (NOTIFY_ON_DISPATCH) {
-        log("[DirectCloudStreamer] Dispatched " + fileName + " to cloud streaming!");
+        log("[DirectCloudStreamer] Dispatched " + safeFileName + " to cloud streaming!");
     }
 })();

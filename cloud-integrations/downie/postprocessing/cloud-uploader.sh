@@ -85,13 +85,14 @@ if [[ -n "$BANDWIDTH_LIMIT" ]]; then
 fi
 
 # Check if file with same name already exists on remote to avoid silent overwrite
-# Use fixed-string exact-line matching to prevent regex interpretation of special characters
+# Pre-fetch directory listing into variable to avoid pipefail / SIGPIPE errors and use -e for leading dashes
 REMOTE_FILENAME="$FILENAME"
-if rclone lsf "${REMOTE_TARGET}" 2>/dev/null | grep -F -x -q "${REMOTE_FILENAME}"; then
+REMOTE_FILE_LIST="$(rclone lsf "${REMOTE_TARGET}" 2>/dev/null || true)"
+if printf '%s\n' "$REMOTE_FILE_LIST" | grep -F -x -e "${REMOTE_FILENAME}" >/dev/null 2>&1; then
   TIMESTAMP="$(date +%s)"
   EXT="${FILENAME##*.}"
   BASE="${FILENAME%.*}"
-  if [[ "$EXT" != "$FILENAME" ]]; then
+  if [[ "$EXT" != "$FILENAME" && -n "$EXT" ]]; then
     REMOTE_FILENAME="${BASE}_${TIMESTAMP}.${EXT}"
   else
     REMOTE_FILENAME="${FILENAME}_${TIMESTAMP}"

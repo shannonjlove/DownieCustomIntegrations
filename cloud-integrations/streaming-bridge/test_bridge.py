@@ -38,13 +38,15 @@ class TestCloudStreamBridge(unittest.TestCase):
         self.assertEqual(sanitize_filename(""), "download.bin")
 
     def test_validate_url(self):
-        from cloud_stream_bridge import validate_url
+        from cloud_stream_bridge import validate_url, get_or_create_auth_token
         self.assertTrue(validate_url("https://example.com/video.mp4"))
         self.assertTrue(validate_url("http://example.com/file.zip?token=123"))
         self.assertFalse(validate_url("-o /etc/passwd"))
         self.assertFalse(validate_url("ftp://example.com/file.bin"))
         self.assertFalse(validate_url(""))
         self.assertFalse(validate_url(None))
+        # Custom token test
+        self.assertEqual(get_or_create_auth_token("custom_token_123"), "custom_token_123")
 
     def test_get_filename_from_url(self):
         self.assertEqual(get_filename_from_url("https://example.com/video.mp4?token=123"), "video.mp4")
@@ -64,7 +66,11 @@ class TestCloudStreamBridge(unittest.TestCase):
         self.assertTrue(validate_rclone_remote("pcloud:Downloads"))
         self.assertTrue(validate_rclone_remote("dropbox:"))
         self.assertTrue(validate_rclone_remote("my-remote_1:path/to/folder"))
-        # Local paths must be rejected
+        # Local paths and Windows drive prefixes must be rejected
+        self.assertFalse(validate_rclone_remote("local:path"))
+        self.assertFalse(validate_rclone_remote("file:path"))
+        self.assertFalse(validate_rclone_remote("C:path"))
+        self.assertFalse(validate_rclone_remote("D:/folder"))
         self.assertFalse(validate_rclone_remote("/etc/passwd"))
         self.assertFalse(validate_rclone_remote("../relative/path"))
         self.assertFalse(validate_rclone_remote("local_folder"))

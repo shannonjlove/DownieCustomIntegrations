@@ -96,16 +96,23 @@ def is_hls_url(url: str) -> bool:
 def validate_rclone_remote(remote: str) -> bool:
     """
     Validates that the destination target is a valid rclone remote.
-    Forbids arbitrary local filesystem paths (which lack a remote: prefix).
+    Forbids arbitrary local filesystem paths (which lack a remote: prefix),
+    single-letter drive paths (e.g. C:), and explicit local backends (local:).
     Format must match 'remote_name:path' where remote_name contains valid characters.
     """
     if not remote or not isinstance(remote, str):
         return False
     # rclone remotes must have a colon separating remote and path, and cannot start with / or .
-    if ":" not in remote:
+    if ":" not in remote or remote.startswith("/") or remote.startswith("."):
         return False
     parts = remote.split(":", 1)
     remote_name = parts[0]
+    # Forbid single-letter prefixes (Windows drive letters like C:)
+    if len(remote_name) <= 1:
+        return False
+    # Forbid explicit local filesystem backends
+    if remote_name.lower() in ("local", "file", "filesystem"):
+        return False
     if not re.match(r'^[a-zA-Z0-9_\-]+$', remote_name):
         return False
     return True
@@ -116,9 +123,6 @@ def check_tool_installed(name: str) -> bool:
     return subprocess.call(f"command -v {name} >/dev/null 2>&1", shell=True) == 0
 
 
-DEFAULT_SHARED_BRIDGE_TOKEN = "downie-cloud-bridge-token-shared-secret"
-
-
 def get_or_create_auth_token(custom_token: str = None) -> str:
     """
     Retrieves or generates a persistent authentication token.
@@ -126,7 +130,7 @@ def get_or_create_auth_token(custom_token: str = None) -> str:
       1. Explicit parameter / CLI flag
       2. Environment variable BRIDGE_AUTH_TOKEN
       3. Stored token in ~/.config/cloud_stream_bridge/auth_token (0600 permissions)
-      4. Default shared secret token matching Downie .dci
+      4. Cryptographically generated random token saved with 0600 permissions
     """
     if custom_token:
         return custom_token
@@ -147,14 +151,14 @@ def get_or_create_auth_token(custom_token: str = None) -> str:
         except Exception as e:
             logger.warning(f"Could not read existing token file: {e}")
 
-    # Use default token matching Downie .dci integration and persist
-    new_token = DEFAULT_SHARED_BRIDGE_TOKEN
+    # Generate a cryptographically random token and persist with 0600 permissions
+    new_token = secrets.token_urlsafe(32)
     try:
         os.makedirs(config_dir, mode=0o700, exist_ok=True)
         with open(token_file, "w") as f:
             f.write(new_token + "\n")
         os.chmod(token_file, 0o600)
-        logger.info(f"Initialized authentication token saved to {token_file}")
+        logger.info(f"Generated new secure authentication token saved to {token_file}")
     except Exception as e:
         logger.warning(f"Could not persist auth token: {e}")
 
@@ -349,6 +353,7 @@ class CloudStreamer:
         dest_file = f"{remote_target.rstrip('/')}/{filename}"
         ffmpeg_cmd = [
             "ffmpeg", "-y", "-loglevel", "error",
+            "-protocol_whitelist", "http,https,tcp,tls,crypto",
             "-i", m3u8_url,
             "-c", "copy",
             "-f", "mp4",
@@ -570,7 +575,7 @@ def run_daemon(port: int = 8765, remote: str = "pcloud:Downloads", token: str = 
     httpd = ThreadingHTTPServer(server_address, BridgeHTTPHandler)
     logger.info(f"Cloud Stream Bridge daemon listening on http://127.0.0.1:{port}")
     logger.info(f"Default remote destination: {remote}")
-    logger.info(f"Authentication token: {auth_token}")
+    logger.info("Authentication: enabled (secure token required)")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

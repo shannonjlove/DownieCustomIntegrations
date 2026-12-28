@@ -116,11 +116,11 @@
 		<key>name</key>
 		<string>pCloud Direct Remote Upload</string>
 		<key>sampleLink</key>
-		<string>https://example.com/pcloud-remote/sample-video</string>
+		<string>https://my.pcloud.com/publink/show?code=sample</string>
 		<key>supportedURLRegex</key>
-		<string>^https?://.*(pcloud-remote).*$</string>
+		<string>^https?://([a-zA-Z0-9-]+\.)?pcloud\.(com|ch)/.*$</string>
 		<key>version</key>
-		<string>1.0.0</string>
+		<string>1.0.1</string>
 	</dict>
 </array>
 </plist>

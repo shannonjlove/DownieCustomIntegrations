@@ -6,22 +6,29 @@
 	<string>// ==============================================================================
 // pCloudDirectRemoteUpload.dci - Downie Custom Integration for pCloud Remote API
 // ==============================================================================
-// Directly calls pCloud's server-side /downloadfile API endpoint from inside Downie.
-// pCloud's servers download the file directly from the host.
+// Securely triggers pCloud server-side remote upload via the local authenticated bridge.
+// Keeps pCloud OAuth credentials protected in local configuration rather than
+// exposing them in client-side page JavaScript.
 // 0 bytes pass through the local machine. 0 bytes saved to local disk.
 
 (function() {
-    window.downie.log("[pCloud API] Checking page for direct media link...");
+    window.downie.log("[pCloud] Checking page for direct media link...");
+
+    function isStreamableURL(u) {
+        if (!u || typeof u !== "string") return false;
+        var trimmed = u.trim();
+        return (trimmed.indexOf("http://") === 0 || trimmed.indexOf("https://") === 0);
+    }
 
     var title = document.title || "pCloud Remote Upload";
     var mediaURL = null;
 
     var video = document.querySelector('video');
-    if (video &amp;&amp; video.src) mediaURL = video.src;
+    if (video &amp;&amp; isStreamableURL(video.src)) mediaURL = video.src;
 
     if (!mediaURL) {
-        var og = document.querySelector('meta[property="og:video"]');
-        if (og) mediaURL = og.content;
+        var og = document.querySelector('meta[property="og:video"], meta[name="twitter:player:stream"]');
+        if (og &amp;&amp; isStreamableURL(og.content)) mediaURL = og.content;
     }
 
     if (!mediaURL) {
@@ -29,51 +36,48 @@
         return;
     }
 
-    // pCloud API Configuration
-    // Set your pCloud OAuth access token here or configure via local bridge
-    var pCloudToken = window.localStorage.getItem("pcloud_access_token") || "YOUR_PCLOUD_ACCESS_TOKEN";
-    var apiHost = "api.pcloud.com"; // or "eapi.pcloud.com" for European accounts
-
-    var apiUrl = "https://" + apiHost + "/downloadfile?access_token=" + encodeURIComponent(pCloudToken) +
-                 "&amp;url=" + encodeURIComponent(mediaURL) +
-                 "&amp;path=" + encodeURIComponent("/Downloads");
+    // Route request through local authenticated bridge daemon (POST /remote-upload)
+    var bridgeEndpoint = "http://127.0.0.1:8765/remote-upload";
+    var bridgeToken = window.localStorage.getItem("cloud_bridge_token") || "";
 
     var xhr = new XMLHttpRequest();
-    xhr.open("GET", apiUrl, true);
+    xhr.open("POST", bridgeEndpoint, true);
+    xhr.setRequestHeader("Content-Type", "application/json");
+    if (bridgeToken) {
+        xhr.setRequestHeader("X-Auth-Token", bridgeToken);
+    }
+    xhr.timeout = 30000;
 
     xhr.onload = function() {
         if (xhr.status === 200) {
-            try {
-                var resp = JSON.parse(xhr.responseText);
-                if (resp.result === 0) {
-                    window.downie.log("[pCloud API] Remote upload accepted by pCloud server!");
-                    var receipt = {
-                        "title": "[pCloud Remote Queued] " + title,
-                        "url": "data:text/plain;charset=utf-8," + encodeURIComponent("pCloud server-side download initiated for: " + mediaURL)
-                    };
-                    window.downie.reportDownload(receipt);
-                    window.downie.reportDone();
-                    return;
-                } else {
-                    window.downie.log("[pCloud API] pCloud returned error code: " + resp.result);
-                }
-            } catch(e) {}
+            window.downie.log("[pCloud] Remote upload accepted by pCloud server!");
+            var receipt = {
+                "title": "[pCloud Remote Queued] " + title,
+                "url": "data:text/plain;charset=utf-8," + encodeURIComponent("pCloud server-side download initiated for: " + mediaURL)
+            };
+            window.downie.reportDownload(receipt);
+            window.downie.reportDone();
+        } else {
+            window.downie.reportError("pCloud remote upload failed via bridge (status " + xhr.status + ").");
         }
-        fallback();
     };
 
     xhr.onerror = function() {
-        window.downie.log("[pCloud API] Request failed. Falling back to local Downie download.");
-        fallback();
+        window.downie.reportError("Local bridge daemon not responding on 127.0.0.1:8765. Verify daemon is running.");
     };
 
-    xhr.send();
+    xhr.ontimeout = function() {
+        window.downie.reportError("pCloud remote upload request timed out connecting to local bridge.");
+    };
 
-    function fallback() {
-        var download = { "title": title, "url": mediaURL };
-        window.downie.reportDownload(download);
-        window.downie.reportDone();
-    }
+    var payload = JSON.stringify({
+        "provider": "pcloud",
+        "url": mediaURL,
+        "folder": "/Downloads",
+        "title": title
+    });
+
+    xhr.send(payload);
 })();
 </string>
 	<key>executionType</key>
@@ -93,10 +97,10 @@
 	<key>resourceDetectionScope</key>
 	<string>fullURL</string>
 	<key>urlRegex</key>
-	<string>^https?://.*(pcloud-remote).*$</string>
+	<string>^https?://([a-zA-Z0-9-]+\.)?pcloud\.(com|ch)/.*$</string>
 	<key>userAgent</key>
 	<string>Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15</string>
 	<key>version</key>
-	<string>1.0.0</string>
+	<string>1.0.1</string>
 </dict>
 </plist>

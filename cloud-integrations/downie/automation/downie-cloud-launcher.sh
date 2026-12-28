@@ -31,43 +31,18 @@ check_mounted() {
     return 0
   fi
 
-  # Find the closest existing ancestor directory for target
-  local check_dir="$target"
-  while [[ ! -d "$check_dir" && "$check_dir" != "/" && "$check_dir" != "." ]]; do
-    check_dir="$(dirname "$check_dir")"
-  done
+  # Normalize target path
+  local norm_target
+  norm_target="$(python3 -c "import os, sys; print(os.path.normpath(sys.argv[1]))" "$target" 2>/dev/null || echo "$target")"
 
-  # On macOS, check against mount points reported by mount or df
-  if [[ "$(uname -s)" == "Darwin" ]]; then
-    # 1. Direct volume prefix check (/Volumes/<volname>)
-    if [[ "$target" =~ ^/Volumes/([^/]+) ]]; then
-      local vol_path="/Volumes/${BASH_REMATCH[1]}"
-      if mount 2>/dev/null | grep -E " on ${vol_path}( |$)" >/dev/null; then
-        return 0
-      fi
-    fi
-    # 2. Check if filesystem differs from root (/)
-    if [[ -d "$check_dir" ]]; then
-      local dir_dev root_dev
-      dir_dev="$(df -P "$check_dir" 2>/dev/null | awk 'NR==2 {print $1}')"
-      root_dev="$(df -P "/" 2>/dev/null | awk 'NR==2 {print $1}')"
-      if [[ -n "$dir_dev" && "$dir_dev" != "$root_dev" ]]; then
-        return 0
-      fi
-    fi
-  else
-    # On Linux / other Unix
-    if command -v mountpoint &>/dev/null && mountpoint -q "$check_dir"; then
+  # Match against active mount table, excluding root and system firmlink volumes
+  while IFS= read -r mnt_pt; do
+    [[ -z "$mnt_pt" || "$mnt_pt" == "/" || "$mnt_pt" == "/System/Volumes/Data" || "$mnt_pt" == "/System/Volumes/VM" || "$mnt_pt" == "/System/Volumes/Preboot" ]] && continue
+    if [[ "$norm_target" == "$mnt_pt" || "$norm_target" == "$mnt_pt"/* ]]; then
       return 0
     fi
-    # Check if target is on a mounted filesystem other than root
-    local target_dev root_dev
-    target_dev="$(df -P "$check_dir" 2>/dev/null | awk 'NR==2 {print $1}')"
-    root_dev="$(df -P "/" 2>/dev/null | awk 'NR==2 {print $1}')"
-    if [[ -n "$target_dev" && "$target_dev" != "$root_dev" ]]; then
-      return 0
-    fi
-  fi
+  done < <(mount 2>/dev/null | awk -F' on ' '{print $2}' | awk '{print $1}')
+
   return 1
 }
 
