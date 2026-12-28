@@ -94,6 +94,8 @@ def is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Check if IP falls within blocked private, loopback, or metadata CIDRs, unwrapping IPv4-mapped IPv6."""
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        return True
     return any(ip in net for net in BLOCKED_NETWORKS)
 
 
@@ -104,8 +106,8 @@ def is_private_or_loopback_url(url: str) -> bool:
         hostname = parsed.hostname
         if not hostname:
             return True
-        hostname_clean = hostname.strip("[]").lower()
-        if hostname_clean in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "metadata.google.internal"):
+        hostname_clean = urllib.parse.unquote(hostname).strip("[]").rstrip(".").lower()
+        if hostname_clean in ("localhost", "127.0.0.1", "::1", "::", "0.0.0.0", "metadata.google.internal"):
             return True
         try:
             ip = ipaddress.ip_address(hostname_clean)
@@ -113,12 +115,14 @@ def is_private_or_loopback_url(url: str) -> bool:
         except ValueError:
             try:
                 resolved = socket.getaddrinfo(hostname_clean, None)
+                if not resolved:
+                    return True
                 for entry in resolved:
                     ip = ipaddress.ip_address(entry[4][0])
                     if is_blocked_ip(ip):
                         return True
             except (socket.gaierror, ValueError):
-                pass
+                return True  # Fail closed on DNS resolution failures
         return False
     except Exception:
         return True
@@ -142,6 +146,11 @@ def check_url_redirects_safe(url: str, timeout: float = 3.0) -> bool:
         with opener.open(req, timeout=timeout) as resp:
             return not is_private_or_loopback_url(resp.geturl())
     except urllib.error.HTTPError as e:
+        error_target = e.filename if hasattr(e, 'filename') and e.filename else (e.url if hasattr(e, 'url') and e.url else url)
+        if is_private_or_loopback_url(error_target):
+            return False
+        if "blocked" in str(e).lower() or "private" in str(e).lower():
+            return False
         if e.code in (401, 403, 404, 405):
             return True
         return False

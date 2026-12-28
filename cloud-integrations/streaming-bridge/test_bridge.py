@@ -55,6 +55,20 @@ class TestCloudStreamBridge(unittest.TestCase):
         self.assertTrue(is_private_or_loopback_url("http://[::ffff:127.0.0.1]/test"))
         self.assertTrue(is_private_or_loopback_url("http://[::ffff:169.254.169.254]/latest/meta-data/"))
         self.assertTrue(is_private_or_loopback_url("http://[::ffff:10.0.0.1]/secret"))
+        # Trailing dots
+        self.assertTrue(is_private_or_loopback_url("http://127.0.0.1./test"))
+        self.assertTrue(is_private_or_loopback_url("http://localhost./test"))
+        # Percent-encoded hostnames
+        self.assertTrue(is_private_or_loopback_url("http://%31%32%37.0.0.1/test"))
+        self.assertTrue(is_private_or_loopback_url("http://%6c%6f%63%61%6c%68%6f%73%74/test"))
+        # Unspecified IP addresses
+        self.assertTrue(is_private_or_loopback_url("http://0.0.0.0/test"))
+        self.assertTrue(is_private_or_loopback_url("http://[::]/test"))
+        # DNS failure fails closed
+        from unittest.mock import patch
+        import socket
+        with patch("socket.getaddrinfo", side_effect=socket.gaierror("DNS failure")):
+            self.assertTrue(is_private_or_loopback_url("http://failing-dns.org/test"))
 
     def test_validate_url(self):
         from cloud_stream_bridge import validate_url, get_or_create_auth_token
