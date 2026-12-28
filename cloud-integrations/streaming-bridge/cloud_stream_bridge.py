@@ -237,23 +237,20 @@ def safe_compare_token(provided: str, expected: str) -> bool:
         return False
 
 
-def make_proxied_hls_url(proxy_base: str, token: str, raw_url: str, base_url: str) -> str:
-    """Constructs a proxied HLS URL preserving the media file extension to satisfy ffmpeg demuxer."""
+def make_proxied_hls_url(proxy_base: str, session_or_token: str, raw_url: str, base_url: str) -> str:
+    """Constructs a proxied HLS URL with percent-encoded path and query parameters."""
     resolved = urllib.parse.urljoin(base_url, raw_url)
     path_part = urllib.parse.urlparse(resolved).path
-    ext = os.path.splitext(path_part)[1].lower()
-    if not ext:
-        ext = ".ts"
-    safe_filename = sanitize_filename(os.path.basename(path_part) or f"segment{ext}")
-    if not safe_filename.endswith(ext):
-        safe_filename = f"{safe_filename}{ext}"
+    raw_name = os.path.basename(path_part) or "segment"
+    safe_name = sanitize_filename(raw_name)
+    encoded_filename = urllib.parse.quote(safe_name, safe="")
     encoded_target = urllib.parse.quote(resolved, safe="")
-    encoded_token = urllib.parse.quote(token or "", safe="")
-    return f"{proxy_base}/{safe_filename}?token={encoded_token}&url={encoded_target}"
+    encoded_param = urllib.parse.quote(session_or_token or "", safe="")
+    return f"{proxy_base}/{encoded_filename}?session={encoded_param}&url={encoded_target}"
 
 
-def rewrite_m3u8_playlist(content: str, base_url: str, proxy_base: str, token: str) -> str:
-    """Rewrites all key and segment URLs in an m3u8 playlist through the local safe proxy."""
+def rewrite_m3u8_playlist(content: str, base_url: str, proxy_base: str, session_or_token: str) -> str:
+    """Rewrites all key, rendition, and segment URLs in an m3u8 playlist through the local safe proxy."""
     out_lines = []
     for line in content.splitlines():
         stripped = line.strip()
@@ -263,11 +260,11 @@ def rewrite_m3u8_playlist(content: str, base_url: str, proxy_base: str, token: s
         if "URI=" in stripped:
             def repl(m):
                 raw = m.group(1)
-                proxied = make_proxied_hls_url(proxy_base, token, raw, base_url)
+                proxied = make_proxied_hls_url(proxy_base, session_or_token, raw, base_url)
                 return f'URI="{proxied}"'
             out_lines.append(re.sub(r'URI=["\']([^"\']+)["\']', repl, line))
         elif not stripped.startswith("#"):
-            proxied = make_proxied_hls_url(proxy_base, token, stripped, base_url)
+            proxied = make_proxied_hls_url(proxy_base, session_or_token, stripped, base_url)
             out_lines.append(proxied)
         else:
             out_lines.append(line)
@@ -595,7 +592,7 @@ class CloudStreamer:
 
     @staticmethod
     def stream_hls_via_ffmpeg(m3u8_url: str, remote_target: str, filename: str,
-                              proxy_url_base: str = None, token: str = None) -> bool:
+                              proxy_url_base: str = None, session_id: str = None) -> bool:
         """
         Stitches HLS/DASH streams into fragmented MP4 using ffmpeg stdout pipe
         and writes directly to cloud remote via 'rclone rcat'.
@@ -610,14 +607,15 @@ class CloudStreamer:
 
         if proxy_url_base:
             encoded_url = urllib.parse.quote(m3u8_url, safe="")
-            encoded_token = urllib.parse.quote(token or "", safe="")
-            input_target = f"{proxy_url_base}/master.m3u8?token={encoded_token}&url={encoded_url}"
+            encoded_sess = urllib.parse.quote(session_id or "", safe="")
+            input_target = f"{proxy_url_base}/master.m3u8?session={encoded_sess}&url={encoded_url}"
         else:
             input_target = m3u8_url
 
         ffmpeg_cmd = [
             "ffmpeg", "-y", "-loglevel", "error",
             "-protocol_whitelist", "crypto,http,https,tcp,tls",
+            "-allowed_extensions", "ALL",
             "-i", input_target,
             "-c", "copy",
             "-f", "mp4",
@@ -660,6 +658,7 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
     auth_token = None
     allow_local_filesystem = False # Set True only in test environments
     allow_private_targets = False  # Set True only in isolated test environments
+    active_hls_sessions = {}      # Active ephemeral stream session IDs -> creation timestamp
 
     def _is_allowed_origin(self, origin: str) -> bool:
         """Only allow loopback / localhost origins."""
@@ -693,11 +692,11 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
         return False
 
     def log_message(self, format, *args):
-        """Redacts sensitive tokens from HTTP access logs."""
+        """Redacts sensitive tokens and session IDs from HTTP access logs."""
         clean_args = []
         for arg in args:
             if isinstance(arg, str):
-                clean_arg = re.sub(r'token=[^&\s]+', 'token=[REDACTED]', arg)
+                clean_arg = re.sub(r'(token|session)=[^&\s]+', r'\1=[REDACTED]', arg)
                 clean_args.append(clean_arg)
             else:
                 clean_args.append(arg)
@@ -728,8 +727,13 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
             })
         elif parsed.path.startswith("/hls-proxy"):
             query = urllib.parse.parse_qs(parsed.query)
+            session_id = query.get("session", [None])[0]
             token = query.get("token", [None])[0]
-            if self.auth_token and not safe_compare_token(token, self.auth_token):
+
+            is_valid_session = session_id and session_id in self.active_hls_sessions
+            is_valid_token = self.auth_token and safe_compare_token(token, self.auth_token)
+
+            if self.auth_token and not (is_valid_session or is_valid_token):
                 self.send_response(401)
                 self.end_headers()
                 return
@@ -761,18 +765,22 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                         return
 
                     content_type = resp.headers.get("Content-Type", "application/octet-stream")
-                    is_playlist = (
+                    raw_body = resp.read()
+
+                    # Sniff content for HLS playlist (#EXTM3U) or extension
+                    is_hls_content = (
+                        b"#EXTM3U" in raw_body[:512] or
                         target_url.split("?")[0].lower().endswith(".m3u8") or
                         "mpegurl" in content_type.lower()
                     )
 
-                    if is_playlist:
-                        content_bytes = resp.read()
+                    if is_hls_content:
                         try:
-                            content_str = content_bytes.decode("utf-8")
+                            content_str = raw_body.decode("utf-8", errors="ignore")
                             if "#EXTM3U" in content_str:
                                 proxy_base = f"http://127.0.0.1:{self.server.server_port}/hls-proxy"
-                                rewritten = rewrite_m3u8_playlist(content_str, final_url, proxy_base, self.auth_token or "")
+                                sess_param = session_id or self.auth_token or ""
+                                rewritten = rewrite_m3u8_playlist(content_str, final_url, proxy_base, sess_param)
                                 rewritten_bytes = rewritten.encode("utf-8")
                                 self.send_response(200)
                                 self.send_header("Content-Type", "application/vnd.apple.mpegurl")
@@ -780,23 +788,21 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                                 self.end_headers()
                                 self.wfile.write(rewritten_bytes)
                                 return
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            logger.error(f"Error rewriting nested playlist: {e}")
 
-                    # Media segment or binary response with Range support
+                    # Media segment or binary response with Range forwarding
                     self.send_response(resp.status)
                     self.send_header("Content-Type", content_type)
                     content_range = resp.headers.get("Content-Range")
                     if content_range:
                         self.send_header("Content-Range", content_range)
-                    content_length = resp.headers.get("Content-Length")
-                    if content_length:
-                        self.send_header("Content-Length", content_length)
+                    self.send_header("Content-Length", str(len(raw_body)))
                     accept_ranges = resp.headers.get("Accept-Ranges")
                     if accept_ranges:
                         self.send_header("Accept-Ranges", accept_ranges)
                     self.end_headers()
-                    shutil.copyfileobj(resp, self.wfile)
+                    self.wfile.write(raw_body)
             except urllib.error.HTTPError as e:
                 self.send_response(e.code)
                 self.end_headers()
@@ -856,18 +862,22 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                     self._send_json(400, {"error": "Forbidden target: HLS playlist references private or loopback segment endpoints"})
                     return
 
+            session_id = secrets.token_hex(16)
+            self.active_hls_sessions[session_id] = time.time()
             proxy_url_base = f"http://127.0.0.1:{self.server.server_port}/hls-proxy"
 
             def do_stream_work():
                 try:
                     if is_hls:
                         target_file = filename if filename.endswith(".mp4") else f"{filename}.mp4"
-                        return CloudStreamer.stream_hls_via_ffmpeg(url, remote, target_file, proxy_url_base=proxy_url_base, token=self.auth_token)
+                        return CloudStreamer.stream_hls_via_ffmpeg(url, remote, target_file, proxy_url_base=proxy_url_base, session_id=session_id)
                     else:
                         return CloudStreamer.stream_via_python_pipe(url, remote, filename)
                 except Exception as e:
                     logger.error(f"Stream error: {e}", exc_info=True)
                     return False
+                finally:
+                    self.active_hls_sessions.pop(session_id, None)
 
             if wait_for_completion:
                 success = do_stream_work()
