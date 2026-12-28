@@ -227,6 +227,53 @@ def validate_hls_playlist_segments(playlist_url: str, max_depth: int = 3, visite
     return True
 
 
+def safe_compare_token(provided: str, expected: str) -> bool:
+    """Safe constant-time token comparison that does not raise TypeError on non-ASCII characters."""
+    if not provided or not expected:
+        return False
+    try:
+        return secrets.compare_digest(str(provided).encode('utf-8'), str(expected).encode('utf-8'))
+    except Exception:
+        return False
+
+
+def make_proxied_hls_url(proxy_base: str, token: str, raw_url: str, base_url: str) -> str:
+    """Constructs a proxied HLS URL preserving the media file extension to satisfy ffmpeg demuxer."""
+    resolved = urllib.parse.urljoin(base_url, raw_url)
+    path_part = urllib.parse.urlparse(resolved).path
+    ext = os.path.splitext(path_part)[1].lower()
+    if not ext:
+        ext = ".ts"
+    safe_filename = sanitize_filename(os.path.basename(path_part) or f"segment{ext}")
+    if not safe_filename.endswith(ext):
+        safe_filename = f"{safe_filename}{ext}"
+    encoded_target = urllib.parse.quote(resolved, safe="")
+    encoded_token = urllib.parse.quote(token or "", safe="")
+    return f"{proxy_base}/{safe_filename}?token={encoded_token}&url={encoded_target}"
+
+
+def rewrite_m3u8_playlist(content: str, base_url: str, proxy_base: str, token: str) -> str:
+    """Rewrites all key and segment URLs in an m3u8 playlist through the local safe proxy."""
+    out_lines = []
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            out_lines.append(line)
+            continue
+        if "URI=" in stripped:
+            def repl(m):
+                raw = m.group(1)
+                proxied = make_proxied_hls_url(proxy_base, token, raw, base_url)
+                return f'URI="{proxied}"'
+            out_lines.append(re.sub(r'URI=["\']([^"\']+)["\']', repl, line))
+        elif not stripped.startswith("#"):
+            proxied = make_proxied_hls_url(proxy_base, token, stripped, base_url)
+            out_lines.append(proxied)
+        else:
+            out_lines.append(line)
+    return "\n".join(out_lines)
+
+
 def get_filename_from_url(url: str, default_prefix: str = "media", default_ext: str = "mp4") -> str:
     """Extract filename from URL path, or synthesize a unique name if extensionless."""
     parsed = urllib.parse.urlparse(url)
@@ -548,98 +595,60 @@ class CloudStreamer:
 
     @staticmethod
     def stream_hls_via_ffmpeg(m3u8_url: str, remote_target: str, filename: str,
-                              proxy_url_base: str = None) -> bool:
+                              proxy_url_base: str = None, token: str = None) -> bool:
         """
         Stitches HLS/DASH streams into fragmented MP4 using ffmpeg stdout pipe
         and writes directly to cloud remote via 'rclone rcat'.
-        Crucial: uses '-movflags frag_keyframe+empty_moov' to allow writing
-        MP4 to non-seekable stdout without temporary local disk cache!
-        Concurrently drains ffmpeg stderr to prevent OS pipe buffer deadlocks.
-        If proxy_url_base is provided, rewrites playlist URLs through the local safe
-        proxy, enforcing SafeRedirectHandler on every segment and redirect dynamically.
+        Strictly enforces protocol whitelist ("crypto,http,https,tcp,tls" - NO 'file' protocol).
+        If proxy_url_base is provided, routes master and variant playlists as well as segments
+        through the local validating proxy, enforcing SafeRedirectHandler on every request dynamically.
         """
         if not check_tool_installed("ffmpeg") or not check_tool_installed("rclone"):
             raise RuntimeError("ffmpeg and rclone must be installed.")
 
         dest_file = f"{remote_target.rstrip('/')}/{filename}"
-        input_target = m3u8_url
-        temp_playlist = None
 
         if proxy_url_base:
-            try:
-                opener = urllib.request.build_opener(SafeRedirectHandler)
-                req = urllib.request.Request(m3u8_url, headers={"User-Agent": "CloudStreamBridge/1.0"})
-                with opener.open(req, timeout=30) as resp:
-                    base_url = resp.geturl()
-                    content = resp.read().decode("utf-8", errors="ignore")
+            encoded_url = urllib.parse.quote(m3u8_url, safe="")
+            encoded_token = urllib.parse.quote(token or "", safe="")
+            input_target = f"{proxy_url_base}/master.m3u8?token={encoded_token}&url={encoded_url}"
+        else:
+            input_target = m3u8_url
 
-                out_lines = []
-                for line in content.splitlines():
-                    stripped = line.strip()
-                    if not stripped:
-                        out_lines.append(line)
-                        continue
-                    if "URI=" in stripped:
-                        def repl(m):
-                            raw = m.group(1)
-                            resolved = urllib.parse.urljoin(base_url, raw)
-                            return f'URI="{proxy_url_base}&url={urllib.parse.quote(resolved, safe="")}"'
-                        out_lines.append(re.sub(r'URI=["\']([^"\']+)["\']', repl, line))
-                    elif not stripped.startswith("#"):
-                        resolved = urllib.parse.urljoin(base_url, stripped)
-                        out_lines.append(f"{proxy_url_base}&url={urllib.parse.quote(resolved, safe='')}")
-                    else:
-                        out_lines.append(line)
+        ffmpeg_cmd = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-protocol_whitelist", "crypto,http,https,tcp,tls",
+            "-i", input_target,
+            "-c", "copy",
+            "-f", "mp4",
+            "-movflags", "frag_keyframe+empty_moov",
+            "-"
+        ]
+        rclone_cmd = ["rclone", "rcat", dest_file]
 
-                temp_fd, temp_playlist = tempfile.mkstemp(prefix="safe_hls_", suffix=".m3u8")
-                with os.fdopen(temp_fd, "w") as f:
-                    f.write("\n".join(out_lines))
-                input_target = temp_playlist
-            except Exception as e:
-                logger.warning(f"Could not rewrite HLS playlist through proxy, using validated direct URL: {e}")
-                input_target = m3u8_url
+        logger.info(f"Streaming HLS via ffmpeg to rclone rcat -> {dest_file}")
+        ffmpeg_proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        t_ffmpeg, ffmpeg_err_lines = CloudStreamer._drain_stderr(ffmpeg_proc)
 
-        try:
-            ffmpeg_cmd = [
-                "ffmpeg", "-y", "-loglevel", "error",
-                "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
-                "-i", input_target,
-                "-c", "copy",
-                "-f", "mp4",
-                "-movflags", "frag_keyframe+empty_moov",
-                "-"
-            ]
-            rclone_cmd = ["rclone", "rcat", dest_file]
+        rclone_proc = subprocess.Popen(rclone_cmd, stdin=ffmpeg_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if ffmpeg_proc.stdout:
+            ffmpeg_proc.stdout.close()
 
-            logger.info(f"Streaming HLS via ffmpeg to rclone rcat -> {dest_file}")
-            ffmpeg_proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            t_ffmpeg, ffmpeg_err_lines = CloudStreamer._drain_stderr(ffmpeg_proc)
+        rclone_out, rclone_err = rclone_proc.communicate()
+        t_ffmpeg.join(timeout=5)
+        ffmpeg_proc.wait()
 
-            rclone_proc = subprocess.Popen(rclone_cmd, stdin=ffmpeg_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            if ffmpeg_proc.stdout:
-                ffmpeg_proc.stdout.close()
+        if ffmpeg_proc.returncode != 0:
+            err_msg = b"".join(ffmpeg_err_lines).decode('utf-8', errors='replace')
+            logger.error(f"ffmpeg failed with code {ffmpeg_proc.returncode}: {err_msg}")
+            return False
 
-            rclone_out, rclone_err = rclone_proc.communicate()
-            t_ffmpeg.join(timeout=5)
-            ffmpeg_proc.wait()
+        if rclone_proc.returncode != 0:
+            logger.error(f"rclone rcat failed with code {rclone_proc.returncode}: {rclone_err}")
+            return False
 
-            if ffmpeg_proc.returncode != 0:
-                err_msg = b"".join(ffmpeg_err_lines).decode('utf-8', errors='replace')
-                logger.error(f"ffmpeg failed with code {ffmpeg_proc.returncode}: {err_msg}")
-                return False
-
-            if rclone_proc.returncode != 0:
-                logger.error(f"rclone rcat failed with code {rclone_proc.returncode}: {rclone_err}")
-                return False
-
-            logger.info(f"Successfully streamed HLS to {dest_file}")
-            return True
-        finally:
-            if temp_playlist and os.path.exists(temp_playlist):
-                try:
-                    os.remove(temp_playlist)
-                except Exception:
-                    pass
+        logger.info(f"Successfully streamed HLS to {dest_file}")
+        return True
 
 
 # ==============================================================================
@@ -670,18 +679,29 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(data).encode("utf-8"))
 
     def _check_authenticated(self) -> bool:
-        """Verifies the bearer or auth token."""
+        """Verifies the bearer or auth token using safe encoding."""
         if not self.auth_token:
             return True # No token configured
         auth_header = self.headers.get("Authorization", "")
         if auth_header.startswith("Bearer "):
             provided = auth_header[7:].strip()
-            if secrets.compare_digest(provided, self.auth_token):
+            if safe_compare_token(provided, self.auth_token):
                 return True
         x_token = self.headers.get("X-Auth-Token", "").strip()
-        if x_token and secrets.compare_digest(x_token, self.auth_token):
+        if x_token and safe_compare_token(x_token, self.auth_token):
             return True
         return False
+
+    def log_message(self, format, *args):
+        """Redacts sensitive tokens from HTTP access logs."""
+        clean_args = []
+        for arg in args:
+            if isinstance(arg, str):
+                clean_arg = re.sub(r'token=[^&\s]+', 'token=[REDACTED]', arg)
+                clean_args.append(clean_arg)
+            else:
+                clean_args.append(arg)
+        super().log_message(format, *clean_args)
 
     def do_OPTIONS(self):
         origin = self.headers.get("Origin")
@@ -706,10 +726,10 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                 "ffmpeg_available": check_tool_installed("ffmpeg"),
                 "curl_available": check_tool_installed("curl")
             })
-        elif parsed.path == "/hls-proxy":
+        elif parsed.path.startswith("/hls-proxy"):
             query = urllib.parse.parse_qs(parsed.query)
             token = query.get("token", [None])[0]
-            if self.auth_token and not (token and secrets.compare_digest(token, self.auth_token)):
+            if self.auth_token and not safe_compare_token(token, self.auth_token):
                 self.send_response(401)
                 self.end_headers()
                 return
@@ -726,7 +746,12 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                 return
 
             opener = urllib.request.build_opener(SafeRedirectHandler)
-            req = urllib.request.Request(target_url, headers={"User-Agent": "CloudStreamBridge/1.0"})
+            req_headers = {"User-Agent": "CloudStreamBridge/1.0"}
+            client_range = self.headers.get("Range")
+            if client_range:
+                req_headers["Range"] = client_range
+
+            req = urllib.request.Request(target_url, headers=req_headers)
             try:
                 with opener.open(req, timeout=30) as resp:
                     final_url = resp.geturl()
@@ -735,9 +760,41 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                         self.end_headers()
                         return
 
-                    self.send_response(200)
                     content_type = resp.headers.get("Content-Type", "application/octet-stream")
+                    is_playlist = (
+                        target_url.split("?")[0].lower().endswith(".m3u8") or
+                        "mpegurl" in content_type.lower()
+                    )
+
+                    if is_playlist:
+                        content_bytes = resp.read()
+                        try:
+                            content_str = content_bytes.decode("utf-8")
+                            if "#EXTM3U" in content_str:
+                                proxy_base = f"http://127.0.0.1:{self.server.server_port}/hls-proxy"
+                                rewritten = rewrite_m3u8_playlist(content_str, final_url, proxy_base, self.auth_token or "")
+                                rewritten_bytes = rewritten.encode("utf-8")
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                                self.send_header("Content-Length", str(len(rewritten_bytes)))
+                                self.end_headers()
+                                self.wfile.write(rewritten_bytes)
+                                return
+                        except Exception:
+                            pass
+
+                    # Media segment or binary response with Range support
+                    self.send_response(resp.status)
                     self.send_header("Content-Type", content_type)
+                    content_range = resp.headers.get("Content-Range")
+                    if content_range:
+                        self.send_header("Content-Range", content_range)
+                    content_length = resp.headers.get("Content-Length")
+                    if content_length:
+                        self.send_header("Content-Length", content_length)
+                    accept_ranges = resp.headers.get("Accept-Ranges")
+                    if accept_ranges:
+                        self.send_header("Accept-Ranges", accept_ranges)
                     self.end_headers()
                     shutil.copyfileobj(resp, self.wfile)
             except urllib.error.HTTPError as e:
@@ -799,13 +856,13 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                     self._send_json(400, {"error": "Forbidden target: HLS playlist references private or loopback segment endpoints"})
                     return
 
-            proxy_url_base = f"http://127.0.0.1:{self.server.server_port}/hls-proxy?token={self.auth_token or ''}"
+            proxy_url_base = f"http://127.0.0.1:{self.server.server_port}/hls-proxy"
 
             def do_stream_work():
                 try:
                     if is_hls:
                         target_file = filename if filename.endswith(".mp4") else f"{filename}.mp4"
-                        return CloudStreamer.stream_hls_via_ffmpeg(url, remote, target_file, proxy_url_base=proxy_url_base)
+                        return CloudStreamer.stream_hls_via_ffmpeg(url, remote, target_file, proxy_url_base=proxy_url_base, token=self.auth_token)
                     else:
                         return CloudStreamer.stream_via_python_pipe(url, remote, filename)
                 except Exception as e:
