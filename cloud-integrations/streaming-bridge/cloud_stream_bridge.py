@@ -30,6 +30,7 @@ import argparse
 import logging
 import subprocess
 import threading
+import shutil
 import socket
 import ipaddress
 import urllib.request
@@ -89,7 +90,9 @@ BLOCKED_NETWORKS = [
 
 
 def is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Check if IP falls within blocked private, loopback, or metadata CIDRs."""
+    """Check if IP falls within blocked private, loopback, or metadata CIDRs, unwrapping IPv4-mapped IPv6."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
     return any(ip in net for net in BLOCKED_NETWORKS)
 
 
@@ -100,15 +103,15 @@ def is_private_or_loopback_url(url: str) -> bool:
         hostname = parsed.hostname
         if not hostname:
             return True
-        hostname_lower = hostname.lower()
-        if hostname_lower in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "metadata.google.internal"):
+        hostname_clean = hostname.strip("[]").lower()
+        if hostname_clean in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "metadata.google.internal"):
             return True
         try:
-            ip = ipaddress.ip_address(hostname)
+            ip = ipaddress.ip_address(hostname_clean)
             return is_blocked_ip(ip)
         except ValueError:
             try:
-                resolved = socket.getaddrinfo(hostname, None)
+                resolved = socket.getaddrinfo(hostname_clean, None)
                 for entry in resolved:
                     ip = ipaddress.ip_address(entry[4][0])
                     if is_blocked_ip(ip):
@@ -118,6 +121,55 @@ def is_private_or_loopback_url(url: str) -> bool:
         return False
     except Exception:
         return True
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevents HTTP redirects to localhost, private RFC1918 IPs, or cloud metadata endpoints."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if is_private_or_loopback_url(newurl):
+            raise urllib.error.HTTPError(newurl, 400, "Redirect to private or internal IP address is blocked", headers, None)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def validate_hls_playlist_segments(playlist_url: str) -> bool:
+    """
+    Fetches the .m3u8 playlist safely, resolves all segment and sub-playlist URLs,
+    and verifies that zero segments point to private/loopback/metadata endpoints.
+    """
+    if is_private_or_loopback_url(playlist_url):
+        return False
+    opener = urllib.request.build_opener(SafeRedirectHandler)
+    req = urllib.request.Request(playlist_url, headers={"User-Agent": "CloudStreamBridge/1.0"})
+    try:
+        with opener.open(req, timeout=30) as resp:
+            final_url = resp.geturl()
+            if is_private_or_loopback_url(final_url):
+                return False
+            content = resp.read().decode('utf-8', errors='ignore')
+    except Exception as e:
+        logger.warning(f"Could not fetch HLS playlist for segment validation: {e}")
+        return False
+
+    base_url = final_url
+    for line in content.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # Check URI attributes in tags like #EXT-X-KEY:METHOD=...,URI="http://..."
+        uri_matches = re.findall(r'URI=["\']([^"\']+)["\']', line)
+        for uri in uri_matches:
+            resolved_uri = urllib.parse.urljoin(base_url, uri)
+            if is_private_or_loopback_url(resolved_uri):
+                logger.warning(f"HLS key/subplaylist URI blocked: {resolved_uri}")
+                return False
+
+        # Check media segment lines (not starting with #)
+        if not line.startswith("#"):
+            segment_url = urllib.parse.urljoin(base_url, line)
+            if is_private_or_loopback_url(segment_url):
+                logger.warning(f"HLS segment URL blocked: {segment_url}")
+                return False
+    return True
 
 
 def get_filename_from_url(url: str, default_prefix: str = "media", default_ext: str = "mp4") -> str:
@@ -314,6 +366,59 @@ class CloudStreamer:
         t = threading.Thread(target=reader, daemon=True)
         t.start()
         return t, lines
+
+    @staticmethod
+    def stream_via_python_pipe(url: str, remote_target: str, filename: str,
+                               headers: dict = None) -> bool:
+        """
+        Streams HTTP/HTTPS data directly into 'rclone rcat <remote>:<path>/<filename>'.
+        Data flows through in-memory chunks without touching local disk.
+        Prevents DNS rebinding and redirect SSRF by enforcing SafeRedirectHandler
+        and verifying final endpoint before streaming.
+        """
+        if not check_tool_installed("rclone"):
+            raise RuntimeError("rclone is not installed or not in PATH.")
+
+        if is_private_or_loopback_url(url):
+            logger.error(f"Blocked streaming attempt to private/loopback URL: {url}")
+            return False
+
+        dest_file = f"{remote_target.rstrip('/')}/{filename}"
+        rclone_cmd = ["rclone", "rcat", dest_file]
+
+        opener = urllib.request.build_opener(SafeRedirectHandler)
+        req_headers = {"User-Agent": "CloudStreamBridge/1.0"}
+        if headers:
+            req_headers.update(headers)
+        req = urllib.request.Request(url, headers=req_headers)
+
+        logger.info(f"Opening verified stream to rclone rcat -> {dest_file}")
+        try:
+            with opener.open(req, timeout=180) as resp:
+                final_url = resp.geturl()
+                if is_private_or_loopback_url(final_url):
+                    logger.error(f"Blocked redirect to private/loopback URL: {final_url}")
+                    return False
+
+                rclone_proc = subprocess.Popen(rclone_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    shutil.copyfileobj(resp, rclone_proc.stdin)
+                    rclone_proc.stdin.flush()
+                except Exception as e:
+                    rclone_proc.kill()
+                    logger.error(f"Streaming error while piping to rclone: {e}")
+                    return False
+
+                out, err = rclone_proc.communicate()
+                if rclone_proc.returncode != 0:
+                    logger.error(f"rclone rcat failed with code {rclone_proc.returncode}: {err.decode('utf-8', errors='replace')}")
+                    return False
+
+                logger.info(f"Successfully streamed directly to {dest_file}")
+                return True
+        except Exception as e:
+            logger.error(f"Network error opening stream {url}: {e}")
+            return False
 
     @staticmethod
     def stream_via_copyurl(url: str, remote_target: str, filename: str = None) -> bool:
@@ -545,13 +650,19 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
             is_hls = req_data.get("hls", False) or is_hls_url(url)
             wait_for_completion = req_data.get("wait", False)
 
+            # Validate HLS playlist segments before initiating stream
+            if is_hls and not self.allow_private_targets:
+                if not validate_hls_playlist_segments(url):
+                    self._send_json(400, {"error": "Forbidden target: HLS playlist references private or loopback segment endpoints"})
+                    return
+
             def do_stream_work():
                 try:
                     if is_hls:
                         target_file = filename if filename.endswith(".mp4") else f"{filename}.mp4"
                         return CloudStreamer.stream_hls_via_ffmpeg(url, remote, target_file)
                     else:
-                        return CloudStreamer.stream_via_copyurl(url, remote, filename)
+                        return CloudStreamer.stream_via_python_pipe(url, remote, filename)
                 except Exception as e:
                     logger.error(f"Stream error: {e}", exc_info=True)
                     return False

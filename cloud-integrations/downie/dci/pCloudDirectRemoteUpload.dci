@@ -4,15 +4,20 @@
 <dict>
 	<key>code</key>
 	<string>// ==============================================================================
-// pCloudDirectRemoteUpload.dci - Downie Custom Integration for pCloud Remote API
+// pCloudDirectRemoteUpload.dci - Downie Custom Integration for pCloud Shares
 // ==============================================================================
-// Securely triggers pCloud server-side remote upload via the local authenticated bridge.
-// Keeps pCloud OAuth credentials protected in local configuration rather than
-// exposing them in client-side page JavaScript.
-// 0 bytes pass through the local machine. 0 bytes saved to local disk.
+// Extracts direct media/file links from pCloud public sharing links (u.pcloud.link,
+// my.pcloud.com, e.pcloud.link, etc.) and delegates download directly to Downie.
+//
+// Security Architecture:
+// - Operates purely through native Downie APIs without exposing credentials in page JS.
+// - Downie routes the download directly into cloud mounts (/Volumes/Cloud-pcloud)
+//   or an in-memory RAM disk buffer (/Volumes/DownieRAMDisk) without consuming SSD space.
+// - For purely server-to-server remote upload via pCloud API (Option B), use the
+//   trusted CLI tool (cloud-integrations/pcloud/pcloud-remote-upload.sh) or JDownloader.
 
 (function() {
-    window.downie.log("[pCloud] Checking page for direct media link...");
+    window.downie.log("[pCloud] Inspecting page for direct download link...");
 
     function isStreamableURL(u) {
         if (!u || typeof u !== "string") return false;
@@ -20,87 +25,54 @@
         return (trimmed.indexOf("http://") === 0 || trimmed.indexOf("https://") === 0);
     }
 
-    var title = document.title || "pCloud Remote Upload";
+    var title = document.title || "pCloud Media";
     var mediaURL = null;
 
+    // 1. Check HTML5 video elements and source tags
     var video = document.querySelector('video');
-    if (video &amp;&amp; isStreamableURL(video.src)) mediaURL = video.src;
+    if (video) {
+        if (isStreamableURL(video.src)) {
+            mediaURL = video.src;
+        } else {
+            var sources = video.querySelectorAll('source');
+            for (var s = 0; s &lt; sources.length; s++) {
+                if (isStreamableURL(sources[s].src)) {
+                    mediaURL = sources[s].src;
+                    break;
+                }
+            }
+        }
+    }
 
+    // 2. Check OpenGraph / Twitter video tags
     if (!mediaURL) {
         var og = document.querySelector('meta[property="og:video"], meta[name="twitter:player:stream"]');
         if (og &amp;&amp; isStreamableURL(og.content)) mediaURL = og.content;
     }
 
+    // 3. Check pCloud direct download buttons / anchors
     if (!mediaURL) {
-        window.downie.reportError("No direct media link detected for pCloud remote upload.");
+        var downloadBtn = document.querySelector('a[download], a.download-button, a[href*="/publink/download"]');
+        if (downloadBtn &amp;&amp; isStreamableURL(downloadBtn.href)) {
+            mediaURL = downloadBtn.href;
+        }
+    }
+
+    if (!mediaURL) {
+        window.downie.reportError("Could not detect a streamable HTTP/HTTPS media link on this pCloud page.");
         return;
     }
 
-    // Route request through local authenticated bridge daemon (POST /remote-upload)
-    var bridgeEndpoint = "http://127.0.0.1:8765/remote-upload";
-    var bridgeToken = window.localStorage.getItem("cloud_bridge_token") || "";
+    // Derive clean filename
+    var cleanTitle = title.replace(/[^a-zA-Z0-9_\-\. ]/g, "").trim().replace(/\s+/g, "_");
 
-    var xhr = new XMLHttpRequest();
-    xhr.open("POST", bridgeEndpoint, true);
-    xhr.setRequestHeader("Content-Type", "application/json");
-    if (bridgeToken) {
-        xhr.setRequestHeader("X-Auth-Token", bridgeToken);
-    }
-    xhr.timeout = 180000;
-
-    xhr.onload = function() {
-        if (xhr.status === 200) {
-            try {
-                var resp = JSON.parse(xhr.responseText);
-                if (resp && resp.result === 0) {
-                    window.downie.log("[pCloud] Remote upload accepted by pCloud server!");
-                    var receipt = {
-                        "title": "[pCloud Remote Queued] " + title,
-                        "url": "data:text/plain;charset=utf-8," + encodeURIComponent("pCloud server-side download initiated for: " + mediaURL)
-                    };
-                    window.downie.reportDownload(receipt);
-                    window.downie.reportDone();
-                    return;
-                } else {
-                    var msg = (resp && resp.error) ? resp.error : ("code " + (resp ? resp.result : "unknown"));
-                    window.downie.reportError("pCloud rejected remote upload: " + msg);
-                    return;
-                }
-            } catch(e) {
-                window.downie.reportError("Invalid JSON response from cloud bridge for pCloud upload.");
-                return;
-            }
-        } else {
-            var errDetail = "";
-            try {
-                var errObj = JSON.parse(xhr.responseText);
-                errDetail = errObj.error ? (": " + errObj.error) : "";
-            } catch(e) {}
-            window.downie.reportError("pCloud remote upload failed via bridge (status " + xhr.status + errDetail + ").");
-        }
+    window.downie.log("[pCloud] Reporting extracted media link to Downie: " + mediaURL);
+    var download = {
+        "title": cleanTitle || "pCloud_Download",
+        "url": mediaURL
     };
-
-    xhr.onerror = function() {
-        window.downie.reportError("Local bridge daemon not responding on 127.0.0.1:8765. Verify daemon is running.");
-    };
-
-    xhr.ontimeout = function() {
-        window.downie.reportError("pCloud remote upload request timed out connecting to local bridge.");
-    };
-
-    var userToken = window.localStorage.getItem("pcloud_access_token") || "";
-    var payloadObj = {
-        "provider": "pcloud",
-        "url": mediaURL,
-        "folder": "/Downloads",
-        "title": title
-    };
-    if (userToken) {
-        payloadObj["token"] = userToken;
-    }
-    var payload = JSON.stringify(payloadObj);
-
-    xhr.send(payload);
+    window.downie.reportDownload(download);
+    window.downie.reportDone();
 })();
 </string>
 	<key>executionType</key>
@@ -124,6 +96,6 @@
 	<key>userAgent</key>
 	<string>Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15</string>
 	<key>version</key>
-	<string>1.0.1</string>
+	<string>1.0.2</string>
 </dict>
 </plist>

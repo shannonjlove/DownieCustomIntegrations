@@ -51,6 +51,10 @@ class TestCloudStreamBridge(unittest.TestCase):
         self.assertTrue(is_private_or_loopback_url("http://10.0.0.1/internal.mp4"))
         self.assertTrue(is_private_or_loopback_url("http://192.168.1.1/stream.m3u8"))
         self.assertTrue(is_private_or_loopback_url("http://metadata.google.internal/computeMetadata/v1/"))
+        # IPv4-mapped IPv6 addresses
+        self.assertTrue(is_private_or_loopback_url("http://[::ffff:127.0.0.1]/test"))
+        self.assertTrue(is_private_or_loopback_url("http://[::ffff:169.254.169.254]/latest/meta-data/"))
+        self.assertTrue(is_private_or_loopback_url("http://[::ffff:10.0.0.1]/secret"))
 
     def test_validate_url(self):
         from cloud_stream_bridge import validate_url, get_or_create_auth_token
@@ -105,6 +109,28 @@ class TestCloudStreamBridge(unittest.TestCase):
         with open(out_path, "r") as f:
             content = f.read()
             self.assertIn("Disallow", content)
+
+    def test_stream_via_python_pipe(self):
+        dest_remote = self.test_dir
+        dest_file = "robots_py.txt"
+        success = CloudStreamer.stream_via_python_pipe(
+            url="https://httpbin.org/robots.txt",
+            remote_target=dest_remote,
+            filename=dest_file
+        )
+        self.assertTrue(success)
+        out_path = os.path.join(dest_remote, dest_file)
+        self.assertTrue(os.path.exists(out_path))
+        with open(out_path, "r") as f:
+            content = f.read()
+            self.assertIn("Disallow", content)
+        # SSRF blocked target
+        blocked = CloudStreamer.stream_via_python_pipe(
+            url="http://127.0.0.1:8080/secret",
+            remote_target=dest_remote,
+            filename="blocked.txt"
+        )
+        self.assertFalse(blocked)
 
     def test_ffmpeg_streaming_mp4_with_stderr_drain(self):
         dest_file = os.path.join(self.test_dir, "synthetic.mp4")
