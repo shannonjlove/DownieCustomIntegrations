@@ -16,6 +16,7 @@ CACHE_MODE="${CACHE_MODE:-minimal}"  # 'off', 'minimal', 'writes', or 'full'
 MAX_CACHE_SIZE="${MAX_CACHE_SIZE:-2G}" # Cap on local disk usage when cache is enabled
 USE_RAMDISK="${USE_RAMDISK:-false}"   # Mount cache in RAM to protect physical SSD
 RAMDISK_SIZE_MB="${RAMDISK_SIZE_MB:-2048}" # 2GB RAM disk
+ALLOW_OTHER="${ALLOW_OTHER:-false}"   # Opt-in flag for Linux --allow-other
 
 # Detect OS
 OS_TYPE="$(uname -s)"
@@ -81,17 +82,26 @@ PLATFORM_FLAGS=()
 if [[ "$OS_TYPE" == "Darwin" ]]; then
   PLATFORM_FLAGS+=(
     --volname "Cloud-${REMOTE_NAME}"
-    --daemon-timeout 30s
+    --daemon-timeout 10m
   )
 else
-  PLATFORM_FLAGS+=(
-    --allow-other
-  )
+  # Only allow other local users access if explicitly opted in
+  if [[ "$ALLOW_OTHER" == "true" ]]; then
+    PLATFORM_FLAGS+=(--allow-other)
+  fi
 fi
+
+# Track child rclone process
+RCLONE_PID=""
 
 # Trap to clean up on exit
 cleanup() {
   echo "Stopping mount at ${MOUNT_POINT}..."
+  if [[ -n "$RCLONE_PID" ]] && kill -0 "$RCLONE_PID" 2>/dev/null; then
+    kill -TERM "$RCLONE_PID" 2>/dev/null || true
+    wait "$RCLONE_PID" 2>/dev/null || true
+  fi
+
   if [[ "$OS_TYPE" == "Darwin" ]]; then
     diskutil unmount force "$MOUNT_POINT" 2>/dev/null || umount "$MOUNT_POINT" 2>/dev/null || true
     if [[ -n "$RAMDISK_DEV" ]]; then
@@ -142,5 +152,7 @@ echo ""
 echo "Mount is active at ${MOUNT_POINT}. Point Downie or JDownloader destination to this path."
 echo "Press Ctrl+C to unmount."
 
-# Run rclone (in foreground so trap handles cleanup)
-exec "${RCLONE_CMD[@]}"
+# Run rclone as child process so shell trap executes on exit/signals
+"${RCLONE_CMD[@]}" &
+RCLONE_PID=$!
+wait "$RCLONE_PID" || true

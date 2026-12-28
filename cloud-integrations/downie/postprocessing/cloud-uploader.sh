@@ -100,9 +100,12 @@ if [[ "$UPLOAD_SUCCESS" == "true" ]]; then
   # Also upload metadata JSON if requested and available
   if [[ "$UPLOAD_METADATA" == "true" && -n "$META_PATH" && -f "$META_PATH" ]]; then
     META_NAME="$(basename "$META_PATH")"
-    rclone copyto "$META_PATH" "${REMOTE_TARGET}/${META_NAME}" >/dev/null 2>&1 || true
-    if [[ "$DELETE_AFTER_UPLOAD" == "true" ]]; then
-      rm -f "$META_PATH"
+    if rclone copyto "$META_PATH" "${REMOTE_TARGET}/${META_NAME}" >/dev/null 2>&1; then
+      if [[ "$DELETE_AFTER_UPLOAD" == "true" ]]; then
+        rm -f "$META_PATH"
+      fi
+    else
+      echo "Warning: Failed to upload metadata sidecar ${META_PATH}; preserving local file." >&2
     fi
   fi
 

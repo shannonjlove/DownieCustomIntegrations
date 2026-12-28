@@ -14,23 +14,39 @@
 (function() {
     window.downie.log("[CloudStream] Initiating cloud stream extractor...");
 
-    // 1. Extract video / media stream from DOM or page metadata
+    // Helper to validate streamable HTTP/HTTPS URLs (disallowing blob: or data: URIs)
+    function isStreamableURL(u) {
+        if (!u || typeof u !== "string") return false;
+        var trimmed = u.trim();
+        return (trimmed.indexOf("http://") === 0 || trimmed.indexOf("https://") === 0);
+    }
+
     var title = document.title || "Cloud Download";
     var streamURL = null;
 
-    // Check HTML5 video elements
+    // 1. Check HTML5 video elements and source tags
     var video = document.querySelector('video');
-    if (video &amp;&amp; video.src) {
-        streamURL = video.src;
+    if (video) {
+        if (isStreamableURL(video.src)) {
+            streamURL = video.src;
+        } else {
+            var sources = video.querySelectorAll('source');
+            for (var s = 0; s &lt; sources.length; s++) {
+                if (isStreamableURL(sources[s].src)) {
+                    streamURL = sources[s].src;
+                    break;
+                }
+            }
+        }
     }
 
-    // Check schema.org / JSON-LD
+    // 2. Check schema.org / JSON-LD
     if (!streamURL) {
         var scripts = document.querySelectorAll('script[type="application/ld+json"]');
         for (var i = 0; i &lt; scripts.length; i++) {
             try {
                 var data = JSON.parse(scripts[i].innerText);
-                if (data.contentUrl) {
+                if (isStreamableURL(data.contentUrl)) {
                     streamURL = data.contentUrl;
                     if (data.name) title = data.name;
                     break;
@@ -39,25 +55,38 @@
         }
     }
 
-    // Check OpenGraph / Twitter video tags
+    // 3. Check OpenGraph / Twitter video tags
     if (!streamURL) {
-        var ogVideo = document.querySelector('meta[property="og:video"]');
-        if (ogVideo) streamURL = ogVideo.content;
+        var ogVideo = document.querySelector('meta[property="og:video"], meta[name="twitter:player:stream"]');
+        if (ogVideo &amp;&amp; isStreamableURL(ogVideo.content)) {
+            streamURL = ogVideo.content;
+        }
     }
 
     if (!streamURL) {
-        window.downie.reportError("Could not detect direct stream URL on this page.");
+        window.downie.reportError("Could not detect a streamable HTTP/HTTPS media URL on this page (ignoring local blob/data streams).");
         return;
     }
 
     window.downie.log("[CloudStream] Found stream URL: " + streamURL);
 
-    // 2. Offload to local Cloud Stream Bridge daemon (Option D)
+    // Derive sanitized filename from title if URL has no file extension
+    var cleanTitle = title.replace(/[^a-zA-Z0-9_\-\. ]/g, "").trim().replace(/\s+/g, "_");
+    var derivedFilename = cleanTitle;
+    if (!/\.(mp4|mkv|webm|mp3|m4a|zip|tar|gz|bin)$/i.test(derivedFilename)) {
+        derivedFilename = cleanTitle ? (cleanTitle + ".mp4") : "download.mp4";
+    }
+
+    // 4. Offload to local Cloud Stream Bridge daemon (Option D)
     var bridgeEndpoint = "http://127.0.0.1:8765/stream";
+    var bridgeToken = window.localStorage.getItem("cloud_bridge_token") || "";
     var xhr = new XMLHttpRequest();
     xhr.open("POST", bridgeEndpoint, true);
     xhr.setRequestHeader("Content-Type", "application/json");
-    xhr.timeout = 5000;
+    if (bridgeToken) {
+        xhr.setRequestHeader("X-Auth-Token", bridgeToken);
+    }
+    xhr.timeout = 10000;
 
     xhr.onload = function() {
         if (xhr.status &gt;= 200 &amp;&amp; xhr.status &lt; 300) {
@@ -70,6 +99,7 @@
             window.downie.reportDownload(receipt);
             window.downie.reportDone();
         } else {
+            window.downie.log("[CloudStream] Bridge returned status " + xhr.status + ". Falling back to Downie native download.");
             fallbackToDownie();
         }
     };
@@ -87,6 +117,7 @@
     var payload = JSON.stringify({
         "url": streamURL,
         "title": title,
+        "filename": derivedFilename,
         "page_url": window.location.href,
         "target_remote": "pcloud:Downloads"
     });
@@ -124,6 +155,6 @@
 	<key>userAgent</key>
 	<string>Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15</string>
 	<key>version</key>
-	<string>1.0.0</string>
+	<string>1.0.1</string>
 </dict>
 </plist>

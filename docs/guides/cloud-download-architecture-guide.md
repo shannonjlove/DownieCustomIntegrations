@@ -200,10 +200,17 @@ python3 cloud-integrations/streaming-bridge/cloud_stream_bridge.py stream \
   --remote "/tmp/mock-cloud" \
   --filename "robots.txt"
 
-# Start local bridge daemon
-python3 cloud-integrations/streaming-bridge/cloud_stream_bridge.py daemon --port 8765
+# Start local bridge daemon (persists token in ~/.config/cloud_stream_bridge/auth_token)
+python3 cloud-integrations/streaming-bridge/cloud_stream_bridge.py daemon --port 8765 --token "YOUR_SECRET_TOKEN"
 ```
-Check health:
+Check health and test streaming:
 ```bash
+# Health check (unauthenticated)
 curl http://127.0.0.1:8765/health
+
+# Stream to cloud via authenticated endpoint
+curl -X POST http://127.0.0.1:8765/stream \
+  -H "Content-Type: application/json" \
+  -H "X-Auth-Token: YOUR_SECRET_TOKEN" \
+  -d '{"url":"https://example.com/video.mp4","remote":"pcloud:Downloads"}'
 ```

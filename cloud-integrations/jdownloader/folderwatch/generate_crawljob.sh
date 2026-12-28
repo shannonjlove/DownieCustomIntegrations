@@ -21,14 +21,9 @@ mkdir -p "$WATCH_DIR"
 JOB_ID="$(date +%s)_$RANDOM"
 JOB_FILE="${WATCH_DIR}/${JOB_ID}.crawljob"
 
-cat <<EOF > "$JOB_FILE"
-text=${URL}
-downloadFolder=${CLOUD_MOUNT_FOLDER}
-packageName=${PACKAGE_NAME}
-autoStart=TRUE
-autoExtract=FALSE
-overwritePackagizerRules=TRUE
-EOF
+# Write crawljob parameters safely using printf to avoid shell variable or command injection
+printf "text=%s\ndownloadFolder=%s\npackageName=%s\nautoStart=TRUE\nextractAfterDownload=FALSE\noverwritePackagizerEnabled=TRUE\n" \
+  "$URL" "$CLOUD_MOUNT_FOLDER" "$PACKAGE_NAME" > "$JOB_FILE"
 
 echo "Created crawljob file: ${JOB_FILE}"
 echo "JDownloader will auto-import and download directly to ${CLOUD_MOUNT_FOLDER}."

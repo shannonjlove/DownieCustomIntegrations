@@ -51,8 +51,17 @@ destroy_ramdisk() {
   echo "Destroying RAM disk ${RAMDISK_NAME}..."
   if [[ "$OS_TYPE" == "Darwin" ]]; then
     if [[ -d "/Volumes/${RAMDISK_NAME}" ]]; then
-      diskutil unmount force "/Volumes/${RAMDISK_NAME}" || umount "/Volumes/${RAMDISK_NAME}"
-      echo "RAM disk unmounted."
+      DISK_NODE="$(diskutil info "/Volumes/${RAMDISK_NAME}" 2>/dev/null | awk -F: '/Part of Whole:/ {print $2}' | tr -d '[:space:]')"
+      if [[ -z "$DISK_NODE" ]]; then
+        DISK_NODE="$(diskutil info "/Volumes/${RAMDISK_NAME}" 2>/dev/null | awk -F: '/Device Node:/ {print $2}' | tr -d '[:space:]')"
+      fi
+      diskutil unmount force "/Volumes/${RAMDISK_NAME}" 2>/dev/null || umount "/Volumes/${RAMDISK_NAME}" 2>/dev/null || true
+      if [[ -n "$DISK_NODE" ]]; then
+        hdiutil detach "$DISK_NODE" -force 2>/dev/null || true
+      else
+        hdiutil detach "/Volumes/${RAMDISK_NAME}" -force 2>/dev/null || true
+      fi
+      echo "RAM disk unmounted and backing device detached."
     else
       echo "RAM disk /Volumes/${RAMDISK_NAME} is not mounted."
     fi

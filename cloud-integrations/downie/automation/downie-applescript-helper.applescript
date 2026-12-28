@@ -18,7 +18,8 @@ on run argv
 	set encodedURL to do shell script "python3 -c \"import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=''))\" " & quoted form of targetURL
 	set encodedDest to do shell script "python3 -c \"import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=''))\" " & quoted form of cloudDestination
 	
-	set downieURI to "downie://XUOpenURL?url=" & encodedURL & "&destination=" & encodedDest & "&postprocessing=custom"
+	-- Downie URL scheme: destination folder override
+	set downieURI to "downie://XUOpenURL?url=" & encodedURL & "&destination=" & encodedDest
 	
 	tell application "Downie 4"
 		activate

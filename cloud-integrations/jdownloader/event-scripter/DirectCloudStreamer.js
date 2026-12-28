@@ -6,7 +6,7 @@
 //
 // How it works:
 // 1. Catches a download right as it begins in JDownloader.
-// 2. Extracts the resolved direct URL (link.getUrl() / link.getContentUrl()).
+// 2. Extracts the resolved direct URL via link.getContentURL().
 // 3. Spawns rclone copyurl asynchronously to stream the file directly from
 //    the remote host into your cloud storage (pCloud, Koofr, Dropbox, Mega, etc.).
 // 4. Immediately aborts / skips the download inside JDownloader so 0 bytes are
@@ -15,7 +15,7 @@
 
 // Configuration
 var CLOUD_REMOTE = "pcloud:Downloads"; // rclone remote name and path
-var RCLONE_PATH = "/usr/local/bin/rclone"; // adjust if /opt/homebrew/bin/rclone or /usr/bin/rclone
+var CUSTOM_RCLONE_BIN = null; // Set explicitly if not in standard PATHs
 var NOTIFY_ON_DISPATCH = true;
 
 (function() {
@@ -29,9 +29,14 @@ var NOTIFY_ON_DISPATCH = true;
         return;
     }
 
-    var downloadURL = link.getContentUrl() || link.getUrl() || link.getPluginUrl();
+    // Resolve URL with correct JDownloader API casing
+    var downloadURL = null;
+    if (link.getContentURL) downloadURL = link.getContentURL();
+    if (!downloadURL && link.getUrl) downloadURL = link.getUrl();
+    if (!downloadURL && link.getPluginURL) downloadURL = link.getPluginURL();
+    if (!downloadURL && link.getContentUrl) downloadURL = link.getContentUrl();
+
     var fileName = link.getName();
-    var packageName = package.getName();
 
     if (!downloadURL || downloadURL.indexOf("http") !== 0) {
         log("[DirectCloudStreamer] Invalid download URL, letting JDownloader handle locally: " + downloadURL);
@@ -48,23 +53,37 @@ var NOTIFY_ON_DISPATCH = true;
     link.abort();
     link.setSkipped(true);
 
+    // Resolve rclone executable path
+    function resolveRClone() {
+        if (CUSTOM_RCLONE_BIN) return CUSTOM_RCLONE_BIN;
+        var candidates = ["/opt/homebrew/bin/rclone", "/usr/local/bin/rclone", "/usr/bin/rclone"];
+        for (var i = 0; i < candidates.length; i++) {
+            try {
+                if (getPath(candidates[i]).exists()) return candidates[i];
+            } catch(e) {}
+        }
+        return "rclone";
+    }
+
+    var rcloneExecutable = resolveRClone();
+
     // Prepare rclone command arguments:
-    // rclone copyurl <URL> <REMOTE_PATH>/<FILENAME>
+    // When explicit filename is provided in destination, omit --auto-filename to avoid argument conflict
     var targetDestination = CLOUD_REMOTE + "/" + fileName;
 
-    log("[DirectCloudStreamer] Spawning rclone copyurl -> " + targetDestination);
+    log("[DirectCloudStreamer] Spawning " + rcloneExecutable + " copyurl -> " + targetDestination);
 
     callAsync(function(exitCode, stdOut, errOut) {
         if (exitCode === 0) {
             log("[DirectCloudStreamer] Successfully streamed " + fileName + " to " + CLOUD_REMOTE);
         } else {
-            log("[DirectCloudStreamer] Error streaming " + fileName + ": " + errOut);
+            log("[DirectCloudStreamer] Error streaming " + fileName + " (exit code " + exitCode + "): " + errOut);
             // Re-enable in JDownloader if cloud offload failed
             link.setSkipped(false);
             link.setProperty("cloud_offloaded", false);
             link.setComment("Cloud stream failed (code " + exitCode + "), restored for local retry");
         }
-    }, RCLONE_PATH, "copyurl", downloadURL, targetDestination, "--auto-filename", "--header-filename");
+    }, rcloneExecutable, "copyurl", downloadURL, targetDestination, "--header-filename");
 
     if (NOTIFY_ON_DISPATCH) {
         log("[DirectCloudStreamer] Dispatched " + fileName + " to cloud streaming!");

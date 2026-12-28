@@ -18,10 +18,10 @@ packageName=CloudImports
 autoStart=TRUE
 
 # Disable automatic archive extraction (prevents local extraction and disk space explosion)
-autoExtract=FALSE
+extractAfterDownload=FALSE
 
-# Overwrite existing files (TRUE or FALSE)
-overwritePackagizerRules=TRUE
+# Allow crawljob settings to take precedence over Packagizer defaults
+overwritePackagizerEnabled=TRUE
 
 # Optional custom file name
 # forcedFileName=custom_filename.mp4

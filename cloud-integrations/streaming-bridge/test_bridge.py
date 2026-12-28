@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-test_bridge.py - Unit and Integration Tests for Cloud Stream Bridge
+test_bridge.py - Comprehensive Unit and Integration Tests for Cloud Stream Bridge
 """
 
 import unittest
@@ -8,15 +8,17 @@ import threading
 import time
 import json
 import urllib.request
+import urllib.error
 import os
 import shutil
 import tempfile
 from cloud_stream_bridge import (
     sanitize_filename,
     get_filename_from_url,
+    is_hls_url,
+    validate_rclone_remote,
     CloudStreamer,
-    run_daemon,
-    HTTPServer,
+    ThreadingHTTPServer,
     BridgeHTTPHandler
 )
 
@@ -30,16 +32,43 @@ class TestCloudStreamBridge(unittest.TestCase):
 
     def test_sanitize_filename(self):
         self.assertEqual(sanitize_filename("valid_name.mp4"), "valid_name.mp4")
-        self.assertEqual(sanitize_filename("bad/name:with?chars.bin"), "bad_name_with_chars.bin")
+        self.assertEqual(sanitize_filename("bad/name:with?chars.bin"), "name_with_chars.bin")
+        self.assertEqual(sanitize_filename("../../etc/passwd"), "passwd")
+        self.assertEqual(sanitize_filename(".hidden"), "hidden")
         self.assertEqual(sanitize_filename(""), "download.bin")
+
+    def test_validate_url(self):
+        from cloud_stream_bridge import validate_url
+        self.assertTrue(validate_url("https://example.com/video.mp4"))
+        self.assertTrue(validate_url("http://example.com/file.zip?token=123"))
+        self.assertFalse(validate_url("-o /etc/passwd"))
+        self.assertFalse(validate_url("ftp://example.com/file.bin"))
+        self.assertFalse(validate_url(""))
+        self.assertFalse(validate_url(None))
 
     def test_get_filename_from_url(self):
         self.assertEqual(get_filename_from_url("https://example.com/video.mp4?token=123"), "video.mp4")
         self.assertEqual(get_filename_from_url("https://example.com/path/archive.tar.gz"), "archive.tar.gz")
         self.assertEqual(get_filename_from_url("https://example.com/no-extension/"), "download.bin")
 
+    def test_is_hls_url(self):
+        self.assertTrue(is_hls_url("https://example.com/live/playlist.m3u8"))
+        self.assertTrue(is_hls_url("https://example.com/live/playlist.m3u8?token=xyz123&expires=9999"))
+        self.assertTrue(is_hls_url("https://example.com/stream.M3U8?param=1"))
+        self.assertFalse(is_hls_url("https://example.com/video.mp4?query=playlist.m3u8"))
+        self.assertFalse(is_hls_url("https://example.com/file.zip"))
+
+    def test_validate_rclone_remote(self):
+        self.assertTrue(validate_rclone_remote("pcloud:Downloads"))
+        self.assertTrue(validate_rclone_remote("dropbox:"))
+        self.assertTrue(validate_rclone_remote("my-remote_1:path/to/folder"))
+        # Local paths must be rejected
+        self.assertFalse(validate_rclone_remote("/etc/passwd"))
+        self.assertFalse(validate_rclone_remote("../relative/path"))
+        self.assertFalse(validate_rclone_remote("local_folder"))
+        self.assertFalse(validate_rclone_remote(""))
+
     def test_stream_via_pipe(self):
-        # Test piping a sample URL directly into rclone rcat
         dest_remote = self.test_dir
         dest_file = "robots.txt"
         success = CloudStreamer.stream_via_pipe(
@@ -54,44 +83,134 @@ class TestCloudStreamBridge(unittest.TestCase):
             content = f.read()
             self.assertIn("Disallow", content)
 
-    def test_ffmpeg_streaming_mp4(self):
-        # Test that ffmpeg can stream fragmented MP4 directly to rclone rcat
+    def test_ffmpeg_streaming_mp4_with_stderr_drain(self):
         dest_file = os.path.join(self.test_dir, "synthetic.mp4")
         import subprocess
+        # Generate video with verbose logs to ensure stderr draining works without deadlock
         ffmpeg_cmd = [
-            "ffmpeg", "-y", "-loglevel", "error",
+            "ffmpeg", "-y", "-v", "warning",
             "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10",
             "-c:v", "libx264", "-f", "mp4",
             "-movflags", "frag_keyframe+empty_moov", "-"
         ]
         rclone_cmd = ["rclone", "rcat", dest_file]
-        p1 = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE)
+        p1 = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        t_drain, err_lines = CloudStreamer._drain_stderr(p1)
+
         p2 = subprocess.Popen(rclone_cmd, stdin=p1.stdout)
         if p1.stdout:
             p1.stdout.close()
+
         p2.communicate()
+        t_drain.join(timeout=5)
         p1.wait()
+
         self.assertEqual(p1.returncode, 0)
         self.assertEqual(p2.returncode, 0)
         self.assertTrue(os.path.exists(dest_file))
         self.assertGreater(os.path.getsize(dest_file), 1000)
 
-    def test_http_daemon_health(self):
-        # Start daemon on high port in a daemon thread
-        port = 8991
-        BridgeHTTPHandler.default_remote = self.test_dir
-        server = HTTPServer(("127.0.0.1", port), BridgeHTTPHandler)
+    def test_http_daemon_auth_and_security(self):
+        port = 8992
+        test_token = "secret_token_1234567890abcdef"
+        BridgeHTTPHandler.default_remote = "pcloud:Downloads"
+        BridgeHTTPHandler.auth_token = test_token
+        BridgeHTTPHandler.allow_local_filesystem = False
+
+        server = ThreadingHTTPServer(("127.0.0.1", port), BridgeHTTPHandler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         time.sleep(0.5)
 
+        base_url = f"http://127.0.0.1:{port}"
+
         try:
-            req = urllib.request.Request(f"http://127.0.0.1:{port}/health")
+            # 1. Unauthenticated health check should succeed
+            req = urllib.request.Request(f"{base_url}/health")
             with urllib.request.urlopen(req, timeout=5) as resp:
                 self.assertEqual(resp.status, 200)
                 data = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(data["status"], "online")
-                self.assertTrue(data["rclone_available"])
+                self.assertTrue(data["auth_required"])
+
+            # 2. Unauthenticated POST /stream must return 401
+            payload = json.dumps({"url": "https://example.com/test.mp4"}).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/stream",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 401)
+
+            # 3. Request with wrong token must return 401
+            req = urllib.request.Request(
+                f"{base_url}/stream",
+                data=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Auth-Token": "wrong_token"
+                },
+                method="POST"
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 401)
+
+            # 4. Request with local filesystem remote must be rejected (400)
+            bad_remote_payload = json.dumps({
+                "url": "https://example.com/test.mp4",
+                "remote": "/etc/malicious/path"
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/stream",
+                data=bad_remote_payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Auth-Token": test_token
+                },
+                method="POST"
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
+
+            # 5. Non-JSON Content-Type must be rejected (415)
+            req = urllib.request.Request(
+                f"{base_url}/stream",
+                data=payload,
+                headers={
+                    "Content-Type": "text/plain",
+                    "X-Auth-Token": test_token
+                },
+                method="POST"
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 415)
+
+            # 6. Valid authenticated request with valid remote should be accepted (202)
+            valid_payload = json.dumps({
+                "url": "https://example.com/test.mp4?token=valid",
+                "remote": "pcloud:Downloads",
+                "filename": "my_video.mp4"
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/stream",
+                data=valid_payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {test_token}"
+                },
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 202)
+                res_data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(res_data["status"], "streaming_started")
+                self.assertEqual(res_data["filename"], "my_video.mp4")
+
         finally:
             server.shutdown()
             server.server_close()

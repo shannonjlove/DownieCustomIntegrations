@@ -35,7 +35,18 @@ var DROPBOX_FOLDER_PATH = "/Downloads";
         return;
     }
 
-    var downloadURL = link.getContentUrl() || link.getUrl();
+    if (PROVIDER !== "pcloud" && PROVIDER !== "dropbox") {
+        log("[RemoteUploadAPI] Unsupported or unconfigured provider: " + PROVIDER);
+        return;
+    }
+
+    // Resolve URL with correct JDownloader API casing
+    var downloadURL = null;
+    if (link.getContentURL) downloadURL = link.getContentURL();
+    if (!downloadURL && link.getUrl) downloadURL = link.getUrl();
+    if (!downloadURL && link.getPluginURL) downloadURL = link.getPluginURL();
+    if (!downloadURL && link.getContentUrl) downloadURL = link.getContentUrl();
+
     var fileName = link.getName();
 
     if (!downloadURL || downloadURL.indexOf("http") !== 0) {
@@ -53,8 +64,6 @@ var DROPBOX_FOLDER_PATH = "/Downloads";
         uploadViaPCloud(downloadURL, fileName);
     } else if (PROVIDER === "dropbox") {
         uploadViaDropbox(downloadURL, fileName);
-    } else {
-        log("[RemoteUploadAPI] Unsupported provider: " + PROVIDER);
     }
 
     function uploadViaPCloud(url, name) {
@@ -73,11 +82,13 @@ var DROPBOX_FOLDER_PATH = "/Downloads";
             } else {
                 log("[RemoteUploadAPI] pCloud error: " + responseText);
                 link.setComment("pCloud API error code: " + res.result);
-                link.setSkipped(false); // retry locally if desired
+                link.setSkipped(false);
+                link.setProperty("cloud_api_queued", false);
             }
         } catch (e) {
             log("[RemoteUploadAPI] Exception calling pCloud API: " + e.message);
             link.setSkipped(false);
+            link.setProperty("cloud_api_queued", false);
         }
     }
 
@@ -89,16 +100,32 @@ var DROPBOX_FOLDER_PATH = "/Downloads";
             "url": url
         });
 
-        // Use callAsync with curl to supply custom Authorization headers
+        // Use callAsync with curl --fail to detect HTTP 4xx/5xx errors
         callAsync(function(exitCode, stdOut, errOut) {
             if (exitCode === 0) {
-                log("[RemoteUploadAPI] Dropbox save_url response: " + stdOut);
-                link.setComment("Remote upload queued on Dropbox: " + destPath);
+                try {
+                    var parsed = JSON.parse(stdOut);
+                    if (parsed.error || parsed.error_summary) {
+                        log("[RemoteUploadAPI] Dropbox API error: " + stdOut);
+                        link.setComment("Dropbox error: " + (parsed.error_summary || "Unknown error"));
+                        link.setSkipped(false);
+                        link.setProperty("cloud_api_queued", false);
+                        return;
+                    }
+                    log("[RemoteUploadAPI] Dropbox save_url response: " + stdOut);
+                    link.setComment("Remote upload queued on Dropbox: " + destPath);
+                } catch(e) {
+                    log("[RemoteUploadAPI] Invalid JSON response from Dropbox: " + stdOut);
+                    link.setSkipped(false);
+                    link.setProperty("cloud_api_queued", false);
+                }
             } else {
-                log("[RemoteUploadAPI] Dropbox error: " + errOut);
+                log("[RemoteUploadAPI] Dropbox HTTP/curl error (code " + exitCode + "): " + errOut);
+                link.setComment("Dropbox request failed (HTTP error/code " + exitCode + ")");
                 link.setSkipped(false);
+                link.setProperty("cloud_api_queued", false);
             }
-        }, "curl", "-s", "-X", "POST", endpoint,
+        }, "curl", "-sS", "--fail", "-X", "POST", endpoint,
            "-H", "Authorization: Bearer " + DROPBOX_TOKEN,
            "-H", "Content-Type: application/json",
            "-d", postData);

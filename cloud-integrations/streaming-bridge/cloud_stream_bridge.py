@@ -17,6 +17,7 @@ Capabilities:
   4. HTTP Daemon Service:
      - Runs on 127.0.0.1:8765 to receive download offload requests from Downie .dci
        scripts, JDownloader Event Scripter, browser extensions, or curl.
+     - Secured with token authentication, local origin restrictions, and rclone remote validation.
 """
 
 import sys
@@ -24,6 +25,7 @@ import os
 import re
 import json
 import time
+import secrets
 import argparse
 import logging
 import subprocess
@@ -31,7 +33,7 @@ import threading
 import urllib.request
 import urllib.error
 import urllib.parse
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,16 +43,33 @@ logging.basicConfig(
 logger = logging.getLogger("CloudStreamBridge")
 
 # ==============================================================================
-# Helper Utilities
+# Helper Utilities & Security Validation
 # ==============================================================================
 
 def sanitize_filename(name: str) -> str:
-    """Sanitize string for safe filenames."""
+    """Sanitize string for safe filenames and prevent path traversal."""
     if not name:
         return "download.bin"
+    # Normalize slashes and strip directory path components
+    basename = os.path.basename(name.replace("\\", "/"))
+    # Prevent path traversal
+    while ".." in basename:
+        basename = basename.replace("..", "")
     # Replace unsafe filesystem characters
-    cleaned = re.sub(r'[/\\:*?"<>|]', '_', name).strip()
+    cleaned = re.sub(r'[/\\:*?"<>|]', '_', basename).strip()
+    # Strip leading dots to prevent hidden file creation
+    cleaned = cleaned.lstrip(".")
     return cleaned if cleaned else "download.bin"
+
+
+def validate_url(url: str) -> bool:
+    """Validates that URL is well-formed, starts with http:// or https://, and has no flag injection."""
+    if not url or not isinstance(url, str):
+        return False
+    trimmed = url.strip()
+    if trimmed.startswith("-"):
+        return False
+    return trimmed.startswith("http://") or trimmed.startswith("https://")
 
 
 def get_filename_from_url(url: str, default: str = "download.bin") -> str:
@@ -62,9 +81,79 @@ def get_filename_from_url(url: str, default: str = "download.bin") -> str:
     return default
 
 
+def is_hls_url(url: str) -> bool:
+    """Detect if URL points to an HLS m3u8 playlist using the parsed URL path."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        path = parsed.path.lower()
+        return path.endswith(".m3u8")
+    except Exception:
+        return False
+
+
+def validate_rclone_remote(remote: str) -> bool:
+    """
+    Validates that the destination target is a valid rclone remote.
+    Forbids arbitrary local filesystem paths (which lack a remote: prefix).
+    Format must match 'remote_name:path' where remote_name contains valid characters.
+    """
+    if not remote or not isinstance(remote, str):
+        return False
+    # rclone remotes must have a colon separating remote and path, and cannot start with / or .
+    if ":" not in remote:
+        return False
+    parts = remote.split(":", 1)
+    remote_name = parts[0]
+    if not re.match(r'^[a-zA-Z0-9_\-]+$', remote_name):
+        return False
+    return True
+
+
 def check_tool_installed(name: str) -> bool:
     """Check if a CLI binary is available in PATH."""
     return subprocess.call(f"command -v {name} >/dev/null 2>&1", shell=True) == 0
+
+
+def get_or_create_auth_token(custom_token: str = None) -> str:
+    """
+    Retrieves or generates a persistent authentication token.
+    Precedence:
+      1. Explicit parameter / CLI flag
+      2. Environment variable BRIDGE_AUTH_TOKEN
+      3. Stored token in ~/.config/cloud_stream_bridge/auth_token (0600 permissions)
+      4. Freshly generated secure hex token
+    """
+    if custom_token:
+        return custom_token
+
+    env_token = os.environ.get("BRIDGE_AUTH_TOKEN")
+    if env_token:
+        return env_token
+
+    config_dir = os.path.expanduser("~/.config/cloud_stream_bridge")
+    token_file = os.path.join(config_dir, "auth_token")
+
+    if os.path.isfile(token_file):
+        try:
+            with open(token_file, "r") as f:
+                saved = f.read().strip()
+                if saved:
+                    return saved
+        except Exception as e:
+            logger.warning(f"Could not read existing token file: {e}")
+
+    # Generate new token and save with secure permissions
+    new_token = secrets.token_hex(24)
+    try:
+        os.makedirs(config_dir, mode=0o700, exist_ok=True)
+        with open(token_file, "w") as f:
+            f.write(new_token + "\n")
+        os.chmod(token_file, 0o600)
+        logger.info(f"Generated new authentication token saved to {token_file}")
+    except Exception as e:
+        logger.warning(f"Could not persist auth token: {e}")
+
+    return new_token
 
 
 # ==============================================================================
@@ -93,13 +182,13 @@ class CloudRemoteUploader:
         logger.info(f"Triggering pCloud remote upload: {url} -> {folder_path}")
 
         req = urllib.request.Request(endpoint, headers={"User-Agent": "CloudStreamBridge/1.0"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             logger.info(f"pCloud response: {data}")
             return data
 
     @staticmethod
-    def upload_dropbox(url: str, access_token: str, dest_path: str) -> dict:
+    def upload_dropbox(url: str, access_token: str, dest_path: str, poll: bool = False) -> dict:
         """
         Calls Dropbox /2/files/save_url API.
         Dropbox servers fetch the file directly into the user's Dropbox account.
@@ -114,9 +203,11 @@ class CloudRemoteUploader:
         logger.info(f"Triggering Dropbox save_url: {url} -> {dest_path}")
 
         req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=60) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             logger.info(f"Dropbox save_url response: {data}")
+            if poll and "async_job_id" in data:
+                return CloudRemoteUploader.poll_dropbox_job(data["async_job_id"], access_token)
             return data
 
     @staticmethod
@@ -149,6 +240,25 @@ class CloudStreamer:
     """Streams data from remote URLs or media streams directly to rclone remotes."""
 
     @staticmethod
+    def _drain_stderr(proc):
+        """Asynchronously drains process stderr to prevent pipe buffer deadlock."""
+        lines = []
+        def reader():
+            try:
+                for line in iter(proc.stderr.readline, b''):
+                    lines.append(line)
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        return t, lines
+
+    @staticmethod
     def stream_via_copyurl(url: str, remote_target: str, filename: str = None) -> bool:
         """
         Uses 'rclone copyurl' to stream directly from URL to cloud remote.
@@ -178,6 +288,7 @@ class CloudStreamer:
         """
         Pipes 'curl -sL' directly into 'rclone rcat <remote>:<path>/<filename>'.
         Streams sequential data with zero bytes written to local disk.
+        Concurrently drains curl stderr to prevent pipe buffer deadlocks.
         """
         if not check_tool_installed("curl") or not check_tool_installed("rclone"):
             raise RuntimeError("curl and rclone must be installed.")
@@ -196,15 +307,19 @@ class CloudStreamer:
 
         logger.info(f"Piping curl directly to rclone rcat -> {dest_file}")
         curl_proc = subprocess.Popen(curl_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        t_curl, curl_err_lines = CloudStreamer._drain_stderr(curl_proc)
+
         rclone_proc = subprocess.Popen(rclone_cmd, stdin=curl_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if curl_proc.stdout:
-            curl_proc.stdout.close() # Allow curl_proc to receive SIGPIPE if rclone_proc exits
+            curl_proc.stdout.close()
 
         rclone_out, rclone_err = rclone_proc.communicate()
-        curl_out, curl_err = curl_proc.communicate()
+        t_curl.join(timeout=5)
+        curl_proc.wait()
 
         if curl_proc.returncode != 0:
-            logger.error(f"curl failed with code {curl_proc.returncode}: {curl_err.decode('utf-8', errors='replace')}")
+            err_msg = b"".join(curl_err_lines).decode('utf-8', errors='replace')
+            logger.error(f"curl failed with code {curl_proc.returncode}: {err_msg}")
             return False
 
         if rclone_proc.returncode != 0:
@@ -221,6 +336,7 @@ class CloudStreamer:
         and writes directly to cloud remote via 'rclone rcat'.
         Crucial: uses '-movflags frag_keyframe+empty_moov' to allow writing
         MP4 to non-seekable stdout without temporary local disk cache!
+        Concurrently drains ffmpeg stderr to prevent OS pipe buffer deadlocks.
         """
         if not check_tool_installed("ffmpeg") or not check_tool_installed("rclone"):
             raise RuntimeError("ffmpeg and rclone must be installed.")
@@ -238,15 +354,19 @@ class CloudStreamer:
 
         logger.info(f"Streaming HLS via ffmpeg to rclone rcat -> {dest_file}")
         ffmpeg_proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        t_ffmpeg, ffmpeg_err_lines = CloudStreamer._drain_stderr(ffmpeg_proc)
+
         rclone_proc = subprocess.Popen(rclone_cmd, stdin=ffmpeg_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        ffmpeg_proc.stdout.close()
+        if ffmpeg_proc.stdout:
+            ffmpeg_proc.stdout.close()
 
         rclone_out, rclone_err = rclone_proc.communicate()
+        t_ffmpeg.join(timeout=5)
         ffmpeg_proc.wait()
 
         if ffmpeg_proc.returncode != 0:
-            ffmpeg_err = ffmpeg_proc.stderr.read().decode('utf-8', errors='replace')
-            logger.error(f"ffmpeg failed with code {ffmpeg_proc.returncode}: {ffmpeg_err}")
+            err_msg = b"".join(ffmpeg_err_lines).decode('utf-8', errors='replace')
+            logger.error(f"ffmpeg failed with code {ffmpeg_proc.returncode}: {err_msg}")
             return False
 
         if rclone_proc.returncode != 0:
@@ -263,22 +383,51 @@ class CloudStreamer:
 
 class BridgeHTTPHandler(BaseHTTPRequestHandler):
     default_remote = "pcloud:Downloads"
+    auth_token = None
+    allow_local_filesystem = False # Set True only in test environments
+
+    def _is_allowed_origin(self, origin: str) -> bool:
+        """Only allow loopback / localhost origins."""
+        if not origin:
+            return False
+        return bool(re.match(r'^https?://(127\.0\.0\.1|localhost)(:\d+)?$', origin))
 
     def _send_json(self, status: int, data: dict):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        origin = self.headers.get("Origin")
+        if origin and self._is_allowed_origin(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Auth-Token")
         self.end_headers()
         self.wfile.write(json.dumps(data).encode("utf-8"))
 
+    def _check_authenticated(self) -> bool:
+        """Verifies the bearer or auth token."""
+        if not self.auth_token:
+            return True # No token configured
+        auth_header = self.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            provided = auth_header[7:].strip()
+            if secrets.compare_digest(provided, self.auth_token):
+                return True
+        x_token = self.headers.get("X-Auth-Token", "").strip()
+        if x_token and secrets.compare_digest(x_token, self.auth_token):
+            return True
+        return False
+
     def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
+        origin = self.headers.get("Origin")
+        if origin and self._is_allowed_origin(origin):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Auth-Token")
+            self.end_headers()
+        else:
+            self.send_response(403)
+            self.end_headers()
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -286,6 +435,7 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(200, {
                 "status": "online",
                 "default_remote": self.default_remote,
+                "auth_required": bool(self.auth_token),
                 "rclone_available": check_tool_installed("rclone"),
                 "ffmpeg_available": check_tool_installed("ffmpeg"),
                 "curl_available": check_tool_installed("curl")
@@ -294,6 +444,16 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Not found"})
 
     def do_POST(self):
+        if not self._check_authenticated():
+            self._send_json(401, {"error": "Unauthorized: valid authentication token required"})
+            return
+
+        # Ensure Content-Type is application/json
+        content_type = self.headers.get("Content-Type", "")
+        if not content_type.startswith("application/json"):
+            self._send_json(415, {"error": "Unsupported Media Type: Content-Type must be application/json"})
+            return
+
         parsed = urllib.parse.urlparse(self.path)
         content_length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(content_length)
@@ -306,22 +466,25 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/stream":
             url = req_data.get("url")
-            if not url:
-                self._send_json(400, {"error": "Missing 'url' parameter"})
+            if not url or not validate_url(url):
+                self._send_json(400, {"error": "Invalid or missing 'url' parameter: must start with http:// or https:// and cannot start with '-'"})
                 return
 
             remote = req_data.get("remote", self.default_remote)
-            filename = req_data.get("filename") or get_filename_from_url(url)
-            is_hls = req_data.get("hls", False) or url.endswith(".m3u8")
+            if not self.allow_local_filesystem and not validate_rclone_remote(remote):
+                self._send_json(400, {
+                    "error": f"Invalid remote destination: '{remote}'. Must be an rclone remote (e.g. 'pcloud:Downloads'), not a local path."
+                })
+                return
+
+            filename = sanitize_filename(req_data.get("filename") or get_filename_from_url(url))
+            is_hls = req_data.get("hls", False) or is_hls_url(url)
 
             # Asynchronous background execution so HTTP call returns immediately
             def run_stream():
                 try:
                     if is_hls:
-                        if not filename.endswith(".mp4"):
-                            target_file = filename + ".mp4"
-                        else:
-                            target_file = filename
+                        target_file = filename if filename.endswith(".mp4") else f"{filename}.mp4"
                         CloudStreamer.stream_hls_via_ffmpeg(url, remote, target_file)
                     else:
                         CloudStreamer.stream_via_copyurl(url, remote, filename)
@@ -342,20 +505,26 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
             url = req_data.get("url")
             token = req_data.get("token")
 
-            if not url or not token:
-                self._send_json(400, {"error": "Missing 'url' or 'token' parameter"})
+            if not url or not validate_url(url):
+                self._send_json(400, {"error": "Invalid or missing 'url' parameter: must start with http:// or https:// and cannot start with '-'"})
+                return
+
+            if not token:
+                self._send_json(400, {"error": "Missing 'token' parameter"})
                 return
 
             try:
                 if provider == "pcloud":
                     folder = req_data.get("folder", "/Downloads")
-                    name = req_data.get("filename")
+                    name = sanitize_filename(req_data.get("filename") or get_filename_from_url(url))
                     api_host = req_data.get("api_host", "api.pcloud.com")
                     res = CloudRemoteUploader.upload_pcloud(url, token, folder, name, api_host)
                     self._send_json(200, res)
                 elif provider == "dropbox":
-                    dest = req_data.get("path") or ("/Downloads/" + (req_data.get("filename") or get_filename_from_url(url)))
-                    res = CloudRemoteUploader.upload_dropbox(url, token, dest)
+                    name = sanitize_filename(req_data.get("filename") or get_filename_from_url(url))
+                    dest = f"{(req_data.get('path') or '/Downloads').rstrip('/')}/{name}"
+                    poll = req_data.get("poll", False)
+                    res = CloudRemoteUploader.upload_dropbox(url, token, dest, poll=poll)
                     self._send_json(200, res)
                 else:
                     self._send_json(400, {"error": f"Unsupported provider: {provider}"})
@@ -366,13 +535,17 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Unknown endpoint"})
 
 
-def run_daemon(port: int = 8765, remote: str = "pcloud:Downloads"):
-    """Starts the local HTTP bridge server."""
+def run_daemon(port: int = 8765, remote: str = "pcloud:Downloads", token: str = None):
+    """Starts the local HTTP bridge server using ThreadingHTTPServer."""
+    auth_token = get_or_create_auth_token(token)
     BridgeHTTPHandler.default_remote = remote
+    BridgeHTTPHandler.auth_token = auth_token
+
     server_address = ("127.0.0.1", port)
-    httpd = HTTPServer(server_address, BridgeHTTPHandler)
+    httpd = ThreadingHTTPServer(server_address, BridgeHTTPHandler)
     logger.info(f"Cloud Stream Bridge daemon listening on http://127.0.0.1:{port}")
     logger.info(f"Default remote destination: {remote}")
+    logger.info(f"Authentication token: {auth_token}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -392,6 +565,7 @@ def main():
     daemon_parser = subparsers.add_parser("daemon", help="Run local HTTP bridge daemon")
     daemon_parser.add_argument("--port", type=int, default=8765, help="Port to listen on (default: 8765)")
     daemon_parser.add_argument("--remote", default="pcloud:Downloads", help="Default rclone remote destination")
+    daemon_parser.add_argument("--token", help="Shared secret auth token (defaults to persistent stored token)")
 
     # Command: stream
     stream_parser = subparsers.add_parser("stream", help="Stream URL directly to cloud remote without disk cache")
@@ -413,10 +587,10 @@ def main():
     args = parser.parse_args()
 
     if args.command == "daemon":
-        run_daemon(port=args.port, remote=args.remote)
+        run_daemon(port=args.port, remote=args.remote, token=args.token)
     elif args.command == "stream":
-        fname = args.filename or get_filename_from_url(args.url)
-        if args.hls or args.url.endswith(".m3u8"):
+        fname = sanitize_filename(args.filename or get_filename_from_url(args.url))
+        if args.hls or is_hls_url(args.url):
             if not fname.endswith(".mp4"):
                 fname += ".mp4"
             success = CloudStreamer.stream_hls_via_ffmpeg(args.url, args.remote, fname)
@@ -431,7 +605,7 @@ def main():
             print(json.dumps(res, indent=2))
             sys.exit(0 if res.get("result") == 0 else 1)
         elif args.provider == "dropbox":
-            dest = f"{args.folder.rstrip('/')}/{args.filename or get_filename_from_url(args.url)}"
+            dest = f"{args.folder.rstrip('/')}/{sanitize_filename(args.filename or get_filename_from_url(args.url))}"
             res = CloudRemoteUploader.upload_dropbox(args.url, args.token, dest)
             print(json.dumps(res, indent=2))
             sys.exit(0)
