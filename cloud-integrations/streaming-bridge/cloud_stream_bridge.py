@@ -146,11 +146,10 @@ def check_url_redirects_safe(url: str, timeout: float = 3.0) -> bool:
         with opener.open(req, timeout=timeout) as resp:
             return not is_private_or_loopback_url(resp.geturl())
     except urllib.error.HTTPError as e:
-        error_target = e.filename if hasattr(e, 'filename') and e.filename else (e.url if hasattr(e, 'url') and e.url else url)
+        error_target = getattr(e, 'filename', None) or getattr(e, 'url', None) or url
         if is_private_or_loopback_url(error_target):
             return False
-        if "blocked" in str(e).lower() or "private" in str(e).lower():
-            return False
+        # Public server HTTP statuses (401, 403, 404, 405) are allowed only when target is not private
         if e.code in (401, 403, 404, 405):
             return True
         return False
@@ -246,19 +245,34 @@ def safe_compare_token(provided: str, expected: str) -> bool:
         return False
 
 
-def make_proxied_hls_url(proxy_base: str, session_or_token: str, raw_url: str, base_url: str) -> str:
-    """Constructs a proxied HLS URL with percent-encoded path and query parameters."""
+def make_proxied_hls_url(proxy_base: str, session_id: str, raw_url: str, base_url: str, is_key: bool = False) -> str:
+    """Constructs a proxied HLS URL with preserved media extension and percent-encoded components."""
     resolved = urllib.parse.urljoin(base_url, raw_url)
-    path_part = urllib.parse.urlparse(resolved).path
-    raw_name = os.path.basename(path_part) or "segment"
-    safe_name = sanitize_filename(raw_name)
-    encoded_filename = urllib.parse.quote(safe_name, safe="")
+    parsed = urllib.parse.urlparse(resolved)
+    path_part = parsed.path
+    raw_name = os.path.basename(path_part)
+    ext = os.path.splitext(path_part)[1].lower()
+
+    if is_key:
+        target_ext = ext if ext in (".key", ".bin") else ".key"
+    elif path_part.lower().endswith(".m3u8"):
+        target_ext = ".m3u8"
+    elif ext in (".ts", ".m4s", ".mp4", ".aac", ".mp3", ".vtt", ".webm", ".mkv"):
+        target_ext = ext
+    else:
+        # Default media segment extension to satisfy ffmpeg HLS demuxer
+        target_ext = ".ts"
+
+    base_name = os.path.splitext(raw_name)[0] if ext else raw_name
+    safe_base = sanitize_filename(base_name or "segment")
+    final_name = f"{safe_base}{target_ext}"
+    encoded_filename = urllib.parse.quote(final_name, safe="")
     encoded_target = urllib.parse.quote(resolved, safe="")
-    encoded_param = urllib.parse.quote(session_or_token or "", safe="")
-    return f"{proxy_base}/{encoded_filename}?session={encoded_param}&url={encoded_target}"
+    encoded_session = urllib.parse.quote(session_id or "", safe="")
+    return f"{proxy_base}/{encoded_filename}?session={encoded_session}&url={encoded_target}"
 
 
-def rewrite_m3u8_playlist(content: str, base_url: str, proxy_base: str, session_or_token: str) -> str:
+def rewrite_m3u8_playlist(content: str, base_url: str, proxy_base: str, session_id: str) -> str:
     """Rewrites all key, rendition, and segment URLs in an m3u8 playlist through the local safe proxy."""
     out_lines = []
     for line in content.splitlines():
@@ -267,13 +281,14 @@ def rewrite_m3u8_playlist(content: str, base_url: str, proxy_base: str, session_
             out_lines.append(line)
             continue
         if "URI=" in stripped:
+            is_key_tag = "#EXT-X-KEY" in stripped
             def repl(m):
                 raw = m.group(1)
-                proxied = make_proxied_hls_url(proxy_base, session_or_token, raw, base_url)
+                proxied = make_proxied_hls_url(proxy_base, session_id, raw, base_url, is_key=is_key_tag)
                 return f'URI="{proxied}"'
             out_lines.append(re.sub(r'URI=["\']([^"\']+)["\']', repl, line))
         elif not stripped.startswith("#"):
-            proxied = make_proxied_hls_url(proxy_base, session_or_token, stripped, base_url)
+            proxied = make_proxied_hls_url(proxy_base, session_id, stripped, base_url, is_key=False)
             out_lines.append(proxied)
         else:
             out_lines.append(line)
@@ -747,6 +762,11 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
 
+            # If authenticated directly by token with no session, mint an ephemeral session
+            if not is_valid_session and is_valid_token:
+                session_id = secrets.token_hex(16)
+                self.active_hls_sessions[session_id] = time.time()
+
             target_url = query.get("url", [None])[0]
             if not target_url or not validate_url(target_url):
                 self.send_response(400)
@@ -774,22 +794,24 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                         return
 
                     content_type = resp.headers.get("Content-Type", "application/octet-stream")
-                    raw_body = resp.read()
+                    first_chunk = resp.read(512)
 
                     # Sniff content for HLS playlist (#EXTM3U) or extension
                     is_hls_content = (
-                        b"#EXTM3U" in raw_body[:512] or
+                        b"#EXTM3U" in first_chunk or
                         target_url.split("?")[0].lower().endswith(".m3u8") or
                         "mpegurl" in content_type.lower()
                     )
 
                     if is_hls_content:
                         try:
-                            content_str = raw_body.decode("utf-8", errors="ignore")
+                            # Playlists are small text files; read remainder up to 5MB limit
+                            rest = resp.read(5 * 1024 * 1024)
+                            content_bytes = first_chunk + rest
+                            content_str = content_bytes.decode("utf-8", errors="ignore")
                             if "#EXTM3U" in content_str:
                                 proxy_base = f"http://127.0.0.1:{self.server.server_port}/hls-proxy"
-                                sess_param = session_id or self.auth_token or ""
-                                rewritten = rewrite_m3u8_playlist(content_str, final_url, proxy_base, sess_param)
+                                rewritten = rewrite_m3u8_playlist(content_str, final_url, proxy_base, session_id or "")
                                 rewritten_bytes = rewritten.encode("utf-8")
                                 self.send_response(200)
                                 self.send_header("Content-Type", "application/vnd.apple.mpegurl")
@@ -800,18 +822,22 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                         except Exception as e:
                             logger.error(f"Error rewriting nested playlist: {e}")
 
-                    # Media segment or binary response with Range forwarding
+                    # Media segment or binary response with Range forwarding: stream chunks directly without buffering full body!
                     self.send_response(resp.status)
                     self.send_header("Content-Type", content_type)
                     content_range = resp.headers.get("Content-Range")
                     if content_range:
                         self.send_header("Content-Range", content_range)
-                    self.send_header("Content-Length", str(len(raw_body)))
+                    content_length = resp.headers.get("Content-Length")
+                    if content_length:
+                        self.send_header("Content-Length", content_length)
                     accept_ranges = resp.headers.get("Accept-Ranges")
                     if accept_ranges:
                         self.send_header("Accept-Ranges", accept_ranges)
                     self.end_headers()
-                    self.wfile.write(raw_body)
+                    self.wfile.write(first_chunk)
+                    shutil.copyfileobj(resp, self.wfile, length=65536)
+                    self.wfile.flush()
             except urllib.error.HTTPError as e:
                 self.send_response(e.code)
                 self.end_headers()
