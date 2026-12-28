@@ -26,9 +26,15 @@ class TestCloudStreamBridge(unittest.TestCase):
 
     def setUp(self):
         self.test_dir = tempfile.mkdtemp(prefix="bridge_test_")
+        self.orig_config_dir = os.environ.get("BRIDGE_CONFIG_DIR")
+        os.environ["BRIDGE_CONFIG_DIR"] = self.test_dir
 
     def tearDown(self):
         shutil.rmtree(self.test_dir, ignore_errors=True)
+        if self.orig_config_dir is not None:
+            os.environ["BRIDGE_CONFIG_DIR"] = self.orig_config_dir
+        else:
+            os.environ.pop("BRIDGE_CONFIG_DIR", None)
 
     def test_sanitize_filename(self):
         self.assertEqual(sanitize_filename("valid_name.mp4"), "valid_name.mp4")
@@ -240,22 +246,30 @@ class TestCloudStreamBridge(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 400)
 
             # 8. Missing token without environment fallback must return 400
-            missing_tok_payload = json.dumps({
-                "provider": "pcloud",
-                "url": "https://example.com/file.bin"
-            }).encode("utf-8")
-            req = urllib.request.Request(
-                f"{base_url}/remote-upload",
-                data=missing_tok_payload,
-                headers={
-                    "Content-Type": "application/json",
-                    "X-Auth-Token": test_token
-                },
-                method="POST"
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(req, timeout=5)
-            self.assertEqual(ctx.exception.code, 400)
+            saved_tokens = {}
+            for k in ["PCLOUD_AUTH_TOKEN", "PCLOUD_TOKEN", "PCLOUD_ACCESS_TOKEN", "DROPBOX_AUTH_TOKEN", "DROPBOX_TOKEN", "DROPBOX_ACCESS_TOKEN"]:
+                if k in os.environ:
+                    saved_tokens[k] = os.environ.pop(k)
+
+            try:
+                missing_tok_payload = json.dumps({
+                    "provider": "pcloud",
+                    "url": "https://example.com/file.bin"
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{base_url}/remote-upload",
+                    data=missing_tok_payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Auth-Token": test_token
+                    },
+                    method="POST"
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(ctx.exception.code, 400)
+            finally:
+                os.environ.update(saved_tokens)
 
         finally:
             server.shutdown()

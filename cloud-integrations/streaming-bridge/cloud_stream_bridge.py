@@ -139,7 +139,7 @@ def get_or_create_auth_token(custom_token: str = None) -> str:
     if env_token:
         return env_token
 
-    config_dir = os.path.expanduser("~/.config/cloud_stream_bridge")
+    config_dir = os.environ.get("BRIDGE_CONFIG_DIR") or os.path.expanduser("~/.config/cloud_stream_bridge")
     token_file = os.path.join(config_dir, "auth_token")
 
     if os.path.isfile(token_file):
@@ -538,10 +538,11 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
 
             # If token not in request body, load from environment or per-user configuration file
             if not token:
+                config_dir = os.environ.get("BRIDGE_CONFIG_DIR") or os.path.expanduser("~/.config/cloud_stream_bridge")
                 if provider == "pcloud":
                     token = os.environ.get("PCLOUD_AUTH_TOKEN") or os.environ.get("PCLOUD_TOKEN") or os.environ.get("PCLOUD_ACCESS_TOKEN")
                     if not token:
-                        cfg_file = os.path.expanduser("~/.config/cloud_stream_bridge/pcloud_token")
+                        cfg_file = os.path.join(config_dir, "pcloud_token")
                         if os.path.isfile(cfg_file):
                             try:
                                 with open(cfg_file, "r") as f:
@@ -551,7 +552,7 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                 elif provider == "dropbox":
                     token = os.environ.get("DROPBOX_AUTH_TOKEN") or os.environ.get("DROPBOX_TOKEN") or os.environ.get("DROPBOX_ACCESS_TOKEN")
                     if not token:
-                        cfg_file = os.path.expanduser("~/.config/cloud_stream_bridge/dropbox_token")
+                        cfg_file = os.path.join(config_dir, "dropbox_token")
                         if os.path.isfile(cfg_file):
                             try:
                                 with open(cfg_file, "r") as f:

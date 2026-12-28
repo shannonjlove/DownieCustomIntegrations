@@ -24,6 +24,19 @@ if [[ -z "$URL_TO_DOWNLOAD" ]]; then
   exit 1
 fi
 
+# Ensure cloud destination is strictly an absolute path
+case "$CLOUD_DESTINATION" in
+  /*)
+    ;;
+  *)
+    echo "Error: Cloud destination path must be an absolute path (got: '${CLOUD_DESTINATION}')." >&2
+    exit 1
+    ;;
+esac
+
+# Normalize path lexically (pure string, no filesystem stat)
+CLOUD_DESTINATION="$(python3 -c "import os, sys; print(os.path.normpath(sys.argv[1]))" "$CLOUD_DESTINATION" 2>/dev/null || echo "$CLOUD_DESTINATION")"
+
 # Verify the cloud mount is actively mounted to prevent writing to local disk accidentally
 check_mounted() {
   local target="$1"
@@ -31,16 +44,11 @@ check_mounted() {
     return 0
   fi
 
-  # Normalize and resolve any symlinks to find the real canonical path
-  local norm_target
-  norm_target="$(python3 -c "import os, sys; print(os.path.realpath(sys.argv[1]))" "$target" 2>/dev/null || echo "$target")"
-
-  # Match against active mount table, resolving mount points as well
+  # Match target path lexically against active mount table without statting mountpoints (preventing hangs on stale FUSE/NFS mounts)
   while IFS= read -r mnt_pt; do
     [[ -z "$mnt_pt" || "$mnt_pt" == "/" || "$mnt_pt" == "/System/Volumes/Data" || "$mnt_pt" == "/System/Volumes/VM" || "$mnt_pt" == "/System/Volumes/Preboot" ]] && continue
-    local real_mnt
-    real_mnt="$(python3 -c "import os, sys; print(os.path.realpath(sys.argv[1]))" "$mnt_pt" 2>/dev/null || echo "$mnt_pt")"
-    if [[ "$norm_target" == "$mnt_pt" || "$norm_target" == "$mnt_pt"/* || "$norm_target" == "$real_mnt" || "$norm_target" == "$real_mnt"/* ]]; then
+    local norm_mnt="${mnt_pt%/}"
+    if [[ "$target" == "$norm_mnt" || "$target" == "$norm_mnt"/* ]]; then
       return 0
     fi
   done < <(mount 2>/dev/null | awk -F' on ' '{print $2}' | awk '{print $1}')
