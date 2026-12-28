@@ -86,15 +86,15 @@
     if (bridgeToken) {
         xhr.setRequestHeader("X-Auth-Token", bridgeToken);
     }
-    xhr.timeout = 10000;
+    xhr.timeout = 1800000;
 
     xhr.onload = function() {
-        if (xhr.status &gt;= 200 &amp;&amp; xhr.status &lt; 300) {
-            window.downie.log("[CloudStream] Successfully queued directly to cloud storage!");
-            // Report receipt to Downie UI so task marks complete without local download
+        if (xhr.status === 200) {
+            window.downie.log("[CloudStream] Stream and cloud upload verified complete!");
+            // Report receipt to Downie UI once cloud upload is fully confirmed
             var receipt = {
                 "title": "[Cloud Streamed] " + title,
-                "url": "data:text/plain;charset=utf-8," + encodeURIComponent("File streamed directly to cloud: " + streamURL)
+                "url": "data:text/plain;charset=utf-8," + encodeURIComponent("File successfully streamed to cloud storage: " + streamURL)
             };
             window.downie.reportDownload(receipt);
             window.downie.reportDone();
@@ -119,7 +119,8 @@
         "title": title,
         "filename": derivedFilename,
         "page_url": window.location.href,
-        "target_remote": "pcloud:Downloads"
+        "target_remote": "pcloud:Downloads",
+        "wait": true
     });
 
     xhr.send(payload);

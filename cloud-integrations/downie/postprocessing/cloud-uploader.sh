@@ -84,23 +84,46 @@ if [[ -n "$BANDWIDTH_LIMIT" ]]; then
   RCLONE_FLAGS+=(--bwlimit "$BANDWIDTH_LIMIT")
 fi
 
-# Execute upload with progress parser
-# rclone outputs stats that we parse into Downie progress
-UPLOAD_SUCCESS=false
+# Check if file with same name already exists on remote to avoid silent overwrite
+REMOTE_FILENAME="$FILENAME"
+if rclone lsf "${REMOTE_TARGET}/${REMOTE_FILENAME}" 2>/dev/null | grep -q "^${REMOTE_FILENAME}$"; then
+  TIMESTAMP="$(date +%s)"
+  EXT="${FILENAME##*.}"
+  BASE="${FILENAME%.*}"
+  if [[ "$EXT" != "$FILENAME" ]]; then
+    REMOTE_FILENAME="${BASE}_${TIMESTAMP}.${EXT}"
+  else
+    REMOTE_FILENAME="${FILENAME}_${TIMESTAMP}"
+  fi
+  echo "Notice: Remote file already exists; saving as unique name: ${REMOTE_FILENAME}"
+fi
 
-# We run rclone and parse its progress line:
-# e.g.: "   12.5 MiB / 100 MiB, 12%, 4.5 MiB/s, ETA 19s"
 echo "downie_progress(0.20, Uploading to ${REMOTE_TARGET%%:*})"
 
-if rclone copyto "$FILE_PATH" "${REMOTE_TARGET}/${FILENAME}" "${RCLONE_FLAGS[@]}"; then
+# Execute rclone and parse live progress into Downie progress format
+# rclone stats line: "   12.5 MiB / 100 MiB, 12%, 4.5 MiB/s, ETA 19s"
+set +e
+while IFS= read -r line; do
+  if [[ "$line" =~ ([0-9]+)% ]]; then
+    pct="${BASH_REMATCH[1]}"
+    frac=$(awk "BEGIN {printf \"%.2f\", 0.20 + ($pct / 100.0) * 0.75}")
+    echo "downie_progress(${frac}, Uploading: ${pct}%)"
+  fi
+done < <(rclone copyto "$FILE_PATH" "${REMOTE_TARGET}/${REMOTE_FILENAME}" "${RCLONE_FLAGS[@]}" 2>&1)
+rclone_status=$?
+set -e
+
+UPLOAD_SUCCESS=false
+if [[ $rclone_status -eq 0 ]]; then
   UPLOAD_SUCCESS=true
 fi
 
 if [[ "$UPLOAD_SUCCESS" == "true" ]]; then
   # Also upload metadata JSON if requested and available
   if [[ "$UPLOAD_METADATA" == "true" && -n "$META_PATH" && -f "$META_PATH" ]]; then
-    META_NAME="$(basename "$META_PATH")"
-    if rclone copyto "$META_PATH" "${REMOTE_TARGET}/${META_NAME}" >/dev/null 2>&1; then
+    META_EXT="${META_PATH##*.}"
+    META_REMOTE_NAME="${REMOTE_FILENAME%.*}.${META_EXT}"
+    if rclone copyto "$META_PATH" "${REMOTE_TARGET}/${META_REMOTE_NAME}" >/dev/null 2>&1; then
       if [[ "$DELETE_AFTER_UPLOAD" == "true" ]]; then
         rm -f "$META_PATH"
       fi

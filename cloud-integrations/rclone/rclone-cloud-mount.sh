@@ -10,7 +10,7 @@ set -euo pipefail
 
 # Defaults
 REMOTE_NAME="${1:-pcloud}"
-REMOTE_PATH="${2:-/Downloads}"
+REMOTE_PATH="${2:-}"                 # Default to remote root so /Downloads is a subfolder inside mount
 MOUNT_POINT="${3:-}"
 CACHE_MODE="${CACHE_MODE:-minimal}"  # 'off', 'minimal', 'writes', or 'full'
 MAX_CACHE_SIZE="${MAX_CACHE_SIZE:-2G}" # Cap on local disk usage when cache is enabled

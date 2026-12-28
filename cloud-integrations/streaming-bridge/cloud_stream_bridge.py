@@ -72,13 +72,15 @@ def validate_url(url: str) -> bool:
     return trimmed.startswith("http://") or trimmed.startswith("https://")
 
 
-def get_filename_from_url(url: str, default: str = "download.bin") -> str:
-    """Extract filename from URL path."""
+def get_filename_from_url(url: str, default_prefix: str = "media", default_ext: str = "mp4") -> str:
+    """Extract filename from URL path, or synthesize a unique name if extensionless."""
     parsed = urllib.parse.urlparse(url)
     basename = os.path.basename(parsed.path)
     if basename and "." in basename:
         return sanitize_filename(basename)
-    return default
+    # Generate unique name based on prefix and timestamp to prevent collisions
+    clean_prefix = sanitize_filename(default_prefix)
+    return f"{clean_prefix}_{int(time.time())}.{default_ext}"
 
 
 def is_hls_url(url: str) -> bool:
@@ -477,28 +479,45 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
                 })
                 return
 
-            filename = sanitize_filename(req_data.get("filename") or get_filename_from_url(url))
+            title_hint = req_data.get("title") or "download"
+            filename = sanitize_filename(req_data.get("filename") or get_filename_from_url(url, default_prefix=title_hint))
             is_hls = req_data.get("hls", False) or is_hls_url(url)
+            wait_for_completion = req_data.get("wait", False)
 
-            # Asynchronous background execution so HTTP call returns immediately
-            def run_stream():
+            def do_stream_work():
                 try:
                     if is_hls:
                         target_file = filename if filename.endswith(".mp4") else f"{filename}.mp4"
-                        CloudStreamer.stream_hls_via_ffmpeg(url, remote, target_file)
+                        return CloudStreamer.stream_hls_via_ffmpeg(url, remote, target_file)
                     else:
-                        CloudStreamer.stream_via_copyurl(url, remote, filename)
+                        return CloudStreamer.stream_via_copyurl(url, remote, filename)
                 except Exception as e:
                     logger.error(f"Stream error: {e}", exc_info=True)
+                    return False
 
-            threading.Thread(target=run_stream, daemon=True).start()
-            self._send_json(202, {
-                "status": "streaming_started",
-                "url": url,
-                "remote": remote,
-                "filename": filename,
-                "is_hls": is_hls
-            })
+            if wait_for_completion:
+                success = do_stream_work()
+                if success:
+                    self._send_json(200, {
+                        "status": "completed",
+                        "url": url,
+                        "remote": remote,
+                        "filename": filename
+                    })
+                else:
+                    self._send_json(500, {
+                        "status": "failed",
+                        "error": "Stream pipeline encountered an error during upload"
+                    })
+            else:
+                threading.Thread(target=do_stream_work, daemon=True).start()
+                self._send_json(202, {
+                    "status": "streaming_started",
+                    "url": url,
+                    "remote": remote,
+                    "filename": filename,
+                    "is_hls": is_hls
+                })
 
         elif parsed.path == "/remote-upload":
             provider = req_data.get("provider", "pcloud").lower()
@@ -515,9 +534,12 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
 
             try:
                 if provider == "pcloud":
+                    api_host = req_data.get("api_host", "api.pcloud.com")
+                    if api_host not in ("api.pcloud.com", "eapi.pcloud.com"):
+                        self._send_json(400, {"error": f"Invalid api_host: '{api_host}'. Must be 'api.pcloud.com' or 'eapi.pcloud.com'."})
+                        return
                     folder = req_data.get("folder", "/Downloads")
                     name = sanitize_filename(req_data.get("filename") or get_filename_from_url(url))
-                    api_host = req_data.get("api_host", "api.pcloud.com")
                     res = CloudRemoteUploader.upload_pcloud(url, token, folder, name, api_host)
                     self._send_json(200, res)
                 elif provider == "dropbox":
@@ -583,6 +605,7 @@ def main():
     remote_parser.add_argument("--folder", default="/Downloads", help="Target cloud folder")
     remote_parser.add_argument("--filename", help="Target filename (optional)")
     remote_parser.add_argument("--api-host", default="api.pcloud.com", help="pCloud API host (api.pcloud.com or eapi.pcloud.com)")
+    remote_parser.add_argument("--poll", action="store_true", help="Poll asynchronous job until completion (Dropbox)")
 
     args = parser.parse_args()
 
@@ -601,12 +624,15 @@ def main():
         sys.exit(0 if success else 1)
     elif args.command == "remote-upload":
         if args.provider == "pcloud":
+            if args.api_host not in ("api.pcloud.com", "eapi.pcloud.com"):
+                sys.stderr.write(f"Invalid api_host: {args.api_host}. Must be api.pcloud.com or eapi.pcloud.com\n")
+                sys.exit(1)
             res = CloudRemoteUploader.upload_pcloud(args.url, args.token, args.folder, args.filename, args.api_host)
             print(json.dumps(res, indent=2))
             sys.exit(0 if res.get("result") == 0 else 1)
         elif args.provider == "dropbox":
             dest = f"{args.folder.rstrip('/')}/{sanitize_filename(args.filename or get_filename_from_url(args.url))}"
-            res = CloudRemoteUploader.upload_dropbox(args.url, args.token, dest)
+            res = CloudRemoteUploader.upload_dropbox(args.url, args.token, dest, poll=args.poll)
             print(json.dumps(res, indent=2))
             sys.exit(0)
     else:

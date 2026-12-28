@@ -49,7 +49,9 @@ class TestCloudStreamBridge(unittest.TestCase):
     def test_get_filename_from_url(self):
         self.assertEqual(get_filename_from_url("https://example.com/video.mp4?token=123"), "video.mp4")
         self.assertEqual(get_filename_from_url("https://example.com/path/archive.tar.gz"), "archive.tar.gz")
-        self.assertEqual(get_filename_from_url("https://example.com/no-extension/"), "download.bin")
+        res_extless = get_filename_from_url("https://example.com/no-extension/")
+        self.assertTrue(res_extless.startswith("media_"))
+        self.assertTrue(res_extless.endswith(".mp4"))
 
     def test_is_hls_url(self):
         self.assertTrue(is_hls_url("https://example.com/live/playlist.m3u8"))
