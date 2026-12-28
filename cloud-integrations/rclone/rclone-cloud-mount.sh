@@ -69,9 +69,15 @@ if [[ "$USE_RAMDISK" == "true" ]]; then
     diskutil erasevolume APFS "RCloneRAMCache" "$RAMDISK_DEV" >/dev/null
     CACHE_DIR="/Volumes/RCloneRAMCache"
   else
-    CACHE_DIR="/tmp/rclone-ramdisk-${REMOTE_NAME}"
-    mkdir -p "$CACHE_DIR"
-    sudo mount -t tmpfs -o "size=${RAMDISK_SIZE_MB}M" tmpfs "$CACHE_DIR"
+    USER_RUNTIME="${XDG_RUNTIME_DIR:-/tmp/user-${UID}}"
+    mkdir -m 0700 -p "$USER_RUNTIME"
+    CACHE_DIR="${USER_RUNTIME}/rclone-ramdisk-${REMOTE_NAME}"
+    if [[ -L "$CACHE_DIR" ]]; then
+      echo "Security Error: RAM disk path '${CACHE_DIR}' exists as a symlink. Aborting." >&2
+      exit 1
+    fi
+    mkdir -m 0700 -p "$CACHE_DIR"
+    sudo mount -t tmpfs -o "size=${RAMDISK_SIZE_MB}M,mode=0700,uid=${UID}" tmpfs "$CACHE_DIR"
   fi
   CACHE_DIR_FLAG=(--cache-dir "$CACHE_DIR")
   echo "RAM disk cache mounted at: ${CACHE_DIR}"

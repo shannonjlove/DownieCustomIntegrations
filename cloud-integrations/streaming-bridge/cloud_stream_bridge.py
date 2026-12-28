@@ -131,12 +131,35 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def validate_hls_playlist_segments(playlist_url: str) -> bool:
+def check_url_redirects_safe(url: str) -> bool:
+    """Verifies that URL and all its redirect hops do not target private/loopback IPs."""
+    if is_private_or_loopback_url(url):
+        return False
+    opener = urllib.request.build_opener(SafeRedirectHandler)
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "CloudStreamBridge/1.0"})
+    try:
+        with opener.open(req, timeout=10) as resp:
+            return not is_private_or_loopback_url(resp.geturl())
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403, 404, 405):
+            return True
+        return False
+    except Exception:
+        return False
+
+
+def validate_hls_playlist_segments(playlist_url: str, max_depth: int = 3, visited: set = None) -> bool:
     """
-    Fetches the .m3u8 playlist safely, resolves all segment and sub-playlist URLs,
-    and verifies that zero segments point to private/loopback/metadata endpoints.
+    Fetches the .m3u8 playlist safely, recursively inspects nested variant/rendition playlists,
+    and verifies that zero segments, sub-playlists, or key URIs point to private/loopback/metadata endpoints.
     """
-    if is_private_or_loopback_url(playlist_url):
+    if visited is None:
+        visited = set()
+    if playlist_url in visited or max_depth <= 0:
+        return True
+    visited.add(playlist_url)
+
+    if not check_url_redirects_safe(playlist_url):
         return False
     opener = urllib.request.build_opener(SafeRedirectHandler)
     req = urllib.request.Request(playlist_url, headers={"User-Agent": "CloudStreamBridge/1.0"})
@@ -155,20 +178,26 @@ def validate_hls_playlist_segments(playlist_url: str) -> bool:
         line = line.strip()
         if not line:
             continue
-        # Check URI attributes in tags like #EXT-X-KEY:METHOD=...,URI="http://..."
+        # Check URI attributes in tags like #EXT-X-KEY:METHOD=...,URI="http://..." or #EXT-X-MEDIA:...,URI="..."
         uri_matches = re.findall(r'URI=["\']([^"\']+)["\']', line)
         for uri in uri_matches:
             resolved_uri = urllib.parse.urljoin(base_url, uri)
-            if is_private_or_loopback_url(resolved_uri):
+            if not check_url_redirects_safe(resolved_uri):
                 logger.warning(f"HLS key/subplaylist URI blocked: {resolved_uri}")
                 return False
+            if resolved_uri.split("?")[0].lower().endswith(".m3u8"):
+                if not validate_hls_playlist_segments(resolved_uri, max_depth - 1, visited):
+                    return False
 
-        # Check media segment lines (not starting with #)
+        # Check media segment lines or variant stream lines (not starting with #)
         if not line.startswith("#"):
             segment_url = urllib.parse.urljoin(base_url, line)
-            if is_private_or_loopback_url(segment_url):
+            if not check_url_redirects_safe(segment_url):
                 logger.warning(f"HLS segment URL blocked: {segment_url}")
                 return False
+            if segment_url.split("?")[0].lower().endswith(".m3u8"):
+                if not validate_hls_playlist_segments(segment_url, max_depth - 1, visited):
+                    return False
     return True
 
 

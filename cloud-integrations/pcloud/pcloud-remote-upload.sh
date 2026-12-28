@@ -41,18 +41,29 @@ url_encode() {
   python3 -c "import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$1"
 }
 
-ENCODED_TOKEN=$(url_encode "$TOKEN")
 ENCODED_URL=$(url_encode "$URL")
 ENCODED_PATH=$(url_encode "$FOLDER_PATH")
 
-ENDPOINT="https://${API_HOST}/downloadfile?access_token=${ENCODED_TOKEN}&url=${ENCODED_URL}&path=${ENCODED_PATH}"
+# Pass endpoint parameters via query, keeping authorization token securely in header
+ENDPOINT="https://${API_HOST}/downloadfile?url=${ENCODED_URL}&path=${ENCODED_PATH}"
 if [[ -n "$TARGET_FILENAME" ]]; then
   ENCODED_NAME=$(url_encode "$TARGET_FILENAME")
   ENDPOINT="${ENDPOINT}&target=${ENCODED_NAME}"
 fi
 
 echo "Dispatching server-side remote upload to pCloud (${API_HOST})..."
-RESPONSE="$(curl -sS --fail "$ENDPOINT" 2>&1)"
+
+# Run curl without passing secret token in command line arguments / ps list
+set +e
+RESPONSE="$(curl -sS -H "Authorization: Bearer ${TOKEN}" "$ENDPOINT" 2>&1)"
+CURL_STATUS=$?
+set -e
+
+if [[ $CURL_STATUS -ne 0 ]]; then
+  echo "Error: curl connection to pCloud API failed (exit code ${CURL_STATUS}):" >&2
+  echo "$RESPONSE" >&2
+  exit 1
+fi
 
 if echo "$RESPONSE" | grep -q '"result": 0'; then
   echo "Successfully queued remote upload on pCloud servers!"

@@ -30,9 +30,15 @@ create_ramdisk() {
     diskutil erasevolume APFS "${RAMDISK_NAME}" "$RAM_DEV"
     MOUNT_PATH="/Volumes/${RAMDISK_NAME}"
   else
-    MOUNT_PATH="/tmp/${RAMDISK_NAME}"
-    mkdir -p "$MOUNT_PATH"
-    sudo mount -t tmpfs -o "size=${SIZE_MB}M" tmpfs "$MOUNT_PATH"
+    USER_RUNTIME="${XDG_RUNTIME_DIR:-/tmp/user-${UID}}"
+    mkdir -m 0700 -p "$USER_RUNTIME"
+    MOUNT_PATH="${USER_RUNTIME}/${RAMDISK_NAME}"
+    if [[ -L "$MOUNT_PATH" ]]; then
+      echo "Security Error: Mount path '${MOUNT_PATH}' exists as a symlink. Aborting." >&2
+      exit 1
+    fi
+    mkdir -m 0700 -p "$MOUNT_PATH"
+    sudo mount -t tmpfs -o "size=${SIZE_MB}M,mode=0700,uid=${UID}" tmpfs "$MOUNT_PATH"
   fi
 
   echo "--------------------------------------------------------"
@@ -66,7 +72,8 @@ destroy_ramdisk() {
       echo "RAM disk /Volumes/${RAMDISK_NAME} is not mounted."
     fi
   else
-    MOUNT_PATH="/tmp/${RAMDISK_NAME}"
+    USER_RUNTIME="${XDG_RUNTIME_DIR:-/tmp/user-${UID}}"
+    MOUNT_PATH="${USER_RUNTIME}/${RAMDISK_NAME}"
     if mountpoint -q "$MOUNT_PATH"; then
       sudo umount "$MOUNT_PATH"
       rmdir "$MOUNT_PATH" || true
@@ -83,7 +90,8 @@ status_ramdisk() {
       echo "Downie RAM disk is not mounted."
     fi
   else
-    MOUNT_PATH="/tmp/${RAMDISK_NAME}"
+    USER_RUNTIME="${XDG_RUNTIME_DIR:-/tmp/user-${UID}}"
+    MOUNT_PATH="${USER_RUNTIME}/${RAMDISK_NAME}"
     if mountpoint -q "$MOUNT_PATH"; then
       df -h "$MOUNT_PATH"
     else
