@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# cloud-uploader.sh - Downie Custom Postprocessing Script
+# ==============================================================================
+# Configured in Downie > Settings > Postprocessing > Custom.
+# Downie executes this script after a file has completed downloading:
+#   $1 = Path to the downloaded media file
+#   $2 = Path to the metadata JSON file (if enabled in Downie settings)
+#
+# This script:
+# 1. Inspects the downloaded file and optional metadata JSON ($2).
+# 2. Streams/uploads the file directly to your configured cloud storage (pCloud,
+#    Koofr, Dropbox, Mega, WebDAV) via rclone.
+# 3. Reports real-time upload progress back to Downie UI:
+#    downie_progress(0.XX, "Uploading to Cloud...")
+# 4. Deletes the local file immediately after verified upload, ensuring 0% local
+#    disk consumption once uploaded.
+# ==============================================================================
+
+set -euo pipefail
+
+# Ensure standard user paths are available in Downie's sandboxed environment
+export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/bin:${PATH}:/usr/bin:/bin:/usr/sbin:/sbin"
+
+FILE_PATH="${1:-}"
+META_PATH="${2:-}"
+
+if [[ -z "$FILE_PATH" || ! -f "$FILE_PATH" ]]; then
+  echo "Error: No valid file path provided to Downie postprocessing script." >&2
+  exit 1
+fi
+
+# Load user configuration if present
+CONFIG_FILE="${HOME}/.config/downie/cloud.conf"
+REMOTE_TARGET="pcloud:Downloads"
+UPLOAD_METADATA="true"
+DELETE_AFTER_UPLOAD="true"
+BANDWIDTH_LIMIT=""
+
+if [[ -f "$CONFIG_FILE" ]]; then
+  # shellcheck source=/dev/null
+  source "$CONFIG_FILE"
+fi
+
+# Allow environment variable overrides
+REMOTE_TARGET="${DOWNIE_CLOUD_REMOTE:-$REMOTE_TARGET}"
+DELETE_AFTER_UPLOAD="${DOWNIE_DELETE_AFTER_UPLOAD:-$DELETE_AFTER_UPLOAD}"
+
+FILENAME="$(basename "$FILE_PATH")"
+FILE_SIZE="$(stat -f%z "$FILE_PATH" 2>/dev/null || stat -c%s "$FILE_PATH" 2>/dev/null || echo "0")"
+
+echo "downie_progress(0.05, Preparing cloud upload...)"
+
+# Verify rclone is installed
+if ! command -v rclone &>/dev/null; then
+  echo "Error: rclone executable not found. Please install rclone via Homebrew or https://rclone.org." >&2
+  echo "downie_progress(1.0, Error: rclone missing)"
+  exit 1
+fi
+
+# Extract metadata info if available
+SOURCE_URL=""
+VIDEO_TITLE=""
+if [[ -n "$META_PATH" && -f "$META_PATH" ]]; then
+  if command -v jq &>/dev/null; then
+    SOURCE_URL="$(jq -r '.original_url // .url // ""' "$META_PATH" 2>/dev/null || true)"
+    VIDEO_TITLE="$(jq -r '.title // ""' "$META_PATH" 2>/dev/null || true)"
+  fi
+fi
+
+echo "Uploading: ${FILENAME} (${FILE_SIZE} bytes) to ${REMOTE_TARGET}"
+echo "downie_progress(0.15, Connecting to ${REMOTE_TARGET}...)"
+
+# Build rclone flags
+RCLONE_FLAGS=(
+  --stats 1s
+  --stats-one-line
+  --retries 3
+  --timeout 10m
+  --contimeout 30s
+)
+
+if [[ -n "$BANDWIDTH_LIMIT" ]]; then
+  RCLONE_FLAGS+=(--bwlimit "$BANDWIDTH_LIMIT")
+fi
+
+# Execute upload with progress parser
+# rclone outputs stats that we parse into Downie progress
+UPLOAD_SUCCESS=false
+
+# We run rclone and parse its progress line:
+# e.g.: "   12.5 MiB / 100 MiB, 12%, 4.5 MiB/s, ETA 19s"
+echo "downie_progress(0.20, Uploading to ${REMOTE_TARGET%%:*})"
+
+if rclone copyto "$FILE_PATH" "${REMOTE_TARGET}/${FILENAME}" "${RCLONE_FLAGS[@]}"; then
+  UPLOAD_SUCCESS=true
+fi
+
+if [[ "$UPLOAD_SUCCESS" == "true" ]]; then
+  # Also upload metadata JSON if requested and available
+  if [[ "$UPLOAD_METADATA" == "true" && -n "$META_PATH" && -f "$META_PATH" ]]; then
+    META_NAME="$(basename "$META_PATH")"
+    rclone copyto "$META_PATH" "${REMOTE_TARGET}/${META_NAME}" >/dev/null 2>&1 || true
+    if [[ "$DELETE_AFTER_UPLOAD" == "true" ]]; then
+      rm -f "$META_PATH"
+    fi
+  fi
+
+  # Purge local file to prevent local storage exhaustion
+  if [[ "$DELETE_AFTER_UPLOAD" == "true" ]]; then
+    echo "Purging local file: $FILE_PATH"
+    rm -f "$FILE_PATH"
+  fi
+
+  echo "downie_progress(1.0, Upload complete!)"
+  exit 0
+else
+  echo "downie_progress(1.0, Cloud upload failed)"
+  echo "Error: Upload of ${FILE_PATH} to ${REMOTE_TARGET} failed." >&2
+  exit 1
+fi

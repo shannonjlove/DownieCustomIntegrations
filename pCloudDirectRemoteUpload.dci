@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>code</key>
+	<string>// ==============================================================================
+// pCloudDirectRemoteUpload.dci - Downie Custom Integration for pCloud Remote API
+// ==============================================================================
+// Directly calls pCloud's server-side /downloadfile API endpoint from inside Downie.
+// pCloud's servers download the file directly from the host.
+// 0 bytes pass through the local machine. 0 bytes saved to local disk.
+
+(function() {
+    window.downie.log("[pCloud API] Checking page for direct media link...");
+
+    var title = document.title || "pCloud Remote Upload";
+    var mediaURL = null;
+
+    var video = document.querySelector('video');
+    if (video &amp;&amp; video.src) mediaURL = video.src;
+
+    if (!mediaURL) {
+        var og = document.querySelector('meta[property="og:video"]');
+        if (og) mediaURL = og.content;
+    }
+
+    if (!mediaURL) {
+        window.downie.reportError("No direct media link detected for pCloud remote upload.");
+        return;
+    }
+
+    // pCloud API Configuration
+    // Set your pCloud OAuth access token here or configure via local bridge
+    var pCloudToken = window.localStorage.getItem("pcloud_access_token") || "YOUR_PCLOUD_ACCESS_TOKEN";
+    var apiHost = "api.pcloud.com"; // or "eapi.pcloud.com" for European accounts
+
+    var apiUrl = "https://" + apiHost + "/downloadfile?access_token=" + encodeURIComponent(pCloudToken) +
+                 "&amp;url=" + encodeURIComponent(mediaURL) +
+                 "&amp;path=" + encodeURIComponent("/Downloads");
+
+    var xhr = new XMLHttpRequest();
+    xhr.open("GET", apiUrl, true);
+
+    xhr.onload = function() {
+        if (xhr.status === 200) {
+            try {
+                var resp = JSON.parse(xhr.responseText);
+                if (resp.result === 0) {
+                    window.downie.log("[pCloud API] Remote upload accepted by pCloud server!");
+                    var receipt = {
+                        "title": "[pCloud Remote Queued] " + title,
+                        "url": "data:text/plain;charset=utf-8," + encodeURIComponent("pCloud server-side download initiated for: " + mediaURL)
+                    };
+                    window.downie.reportDownload(receipt);
+                    window.downie.reportDone();
+                    return;
+                } else {
+                    window.downie.log("[pCloud API] pCloud returned error code: " + resp.result);
+                }
+            } catch(e) {}
+        }
+        fallback();
+    };
+
+    xhr.onerror = function() {
+        window.downie.log("[pCloud API] Request failed. Falling back to local Downie download.");
+        fallback();
+    };
+
+    xhr.send();
+
+    function fallback() {
+        var download = { "title": title, "url": mediaURL };
+        window.downie.reportDownload(download);
+        window.downie.reportDone();
+    }
+})();
+</string>
+	<key>executionType</key>
+	<string>javaScript</string>
+	<key>identifier</key>
+	<string>A1C3E4F6-7B8D-4E9A-8F12-3D5C6E7F8A9B</string>
+	<key>isFromOnlineRegistry</key>
+	<false/>
+	<key>name</key>
+	<string>pCloud Direct Remote Upload</string>
+	<key>postLoadDelay</key>
+	<integer>1</integer>
+	<key>resourceDetectionMatch</key>
+	<string></string>
+	<key>resourceDetectionMatching</key>
+	<string>literal</string>
+	<key>resourceDetectionScope</key>
+	<string>fullURL</string>
+	<key>urlRegex</key>
+	<string>^https?://.*(pcloud-remote).*$</string>
+	<key>userAgent</key>
+	<string>Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15</string>
+	<key>version</key>
+	<string>1.0.0</string>
+</dict>
+</plist>

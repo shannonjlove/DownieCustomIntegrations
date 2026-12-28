@@ -1,0 +1,129 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>code</key>
+	<string>// ==============================================================================
+// CloudStreamExtractor.dci - Downie Custom Integration for Direct Cloud Offload
+// ==============================================================================
+// Runs inside Downie's internal WebKit context.
+// Intercepts the media stream / download URL, then dispatches it to the local
+// Cloud Stream Bridge (http://127.0.0.1:8765/stream) or triggers a cloud upload.
+// Bypasses local disk storage entirely.
+
+(function() {
+    window.downie.log("[CloudStream] Initiating cloud stream extractor...");
+
+    // 1. Extract video / media stream from DOM or page metadata
+    var title = document.title || "Cloud Download";
+    var streamURL = null;
+
+    // Check HTML5 video elements
+    var video = document.querySelector('video');
+    if (video &amp;&amp; video.src) {
+        streamURL = video.src;
+    }
+
+    // Check schema.org / JSON-LD
+    if (!streamURL) {
+        var scripts = document.querySelectorAll('script[type="application/ld+json"]');
+        for (var i = 0; i &lt; scripts.length; i++) {
+            try {
+                var data = JSON.parse(scripts[i].innerText);
+                if (data.contentUrl) {
+                    streamURL = data.contentUrl;
+                    if (data.name) title = data.name;
+                    break;
+                }
+            } catch(e) {}
+        }
+    }
+
+    // Check OpenGraph / Twitter video tags
+    if (!streamURL) {
+        var ogVideo = document.querySelector('meta[property="og:video"]');
+        if (ogVideo) streamURL = ogVideo.content;
+    }
+
+    if (!streamURL) {
+        window.downie.reportError("Could not detect direct stream URL on this page.");
+        return;
+    }
+
+    window.downie.log("[CloudStream] Found stream URL: " + streamURL);
+
+    // 2. Offload to local Cloud Stream Bridge daemon (Option D)
+    var bridgeEndpoint = "http://127.0.0.1:8765/stream";
+    var xhr = new XMLHttpRequest();
+    xhr.open("POST", bridgeEndpoint, true);
+    xhr.setRequestHeader("Content-Type", "application/json");
+    xhr.timeout = 5000;
+
+    xhr.onload = function() {
+        if (xhr.status &gt;= 200 &amp;&amp; xhr.status &lt; 300) {
+            window.downie.log("[CloudStream] Successfully queued directly to cloud storage!");
+            // Report receipt to Downie UI so task marks complete without local download
+            var receipt = {
+                "title": "[Cloud Streamed] " + title,
+                "url": "data:text/plain;charset=utf-8," + encodeURIComponent("File streamed directly to cloud: " + streamURL)
+            };
+            window.downie.reportDownload(receipt);
+            window.downie.reportDone();
+        } else {
+            fallbackToDownie();
+        }
+    };
+
+    xhr.onerror = function() {
+        window.downie.log("[CloudStream] Bridge daemon not running at 127.0.0.1:8765. Falling back to Downie native download.");
+        fallbackToDownie();
+    };
+
+    xhr.ontimeout = function() {
+        window.downie.log("[CloudStream] Bridge timeout. Falling back to Downie native download.");
+        fallbackToDownie();
+    };
+
+    var payload = JSON.stringify({
+        "url": streamURL,
+        "title": title,
+        "page_url": window.location.href,
+        "target_remote": "pcloud:Downloads"
+    });
+
+    xhr.send(payload);
+
+    function fallbackToDownie() {
+        var download = {
+            "title": title,
+            "url": streamURL
+        };
+        window.downie.reportDownload(download);
+        window.downie.reportDone();
+    }
+})();
+</string>
+	<key>executionType</key>
+	<string>javaScript</string>
+	<key>identifier</key>
+	<string>B9E31201-1C25-4F5A-8B1E-7D4C82A51902</string>
+	<key>isFromOnlineRegistry</key>
+	<false/>
+	<key>name</key>
+	<string>Cloud Stream Direct Extractor</string>
+	<key>postLoadDelay</key>
+	<integer>1</integer>
+	<key>resourceDetectionMatch</key>
+	<string></string>
+	<key>resourceDetectionMatching</key>
+	<string>literal</string>
+	<key>resourceDetectionScope</key>
+	<string>fullURL</string>
+	<key>urlRegex</key>
+	<string>^https?://.*(direct-stream|cloud-offload).*$</string>
+	<key>userAgent</key>
+	<string>Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15</string>
+	<key>version</key>
+	<string>1.0.0</string>
+</dict>
+</plist>
